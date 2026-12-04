@@ -1,0 +1,2491 @@
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
+use std::num::NonZeroU64;
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use eframe::egui;
+use flate2::read::MultiGzDecoder;
+use flate2::write::GzEncoder;
+use rayon::prelude::*;
+use sevenz_rust2::encoder_options::Lzma2Options;
+use sevenz_rust2::{ArchiveEntry, ArchiveReader, ArchiveWriter, Password};
+use walkdir::WalkDir;
+use zip::write::SimpleFileOptions;
+use zip::CompressionMethod;
+
+use crate::config::{ArchiveFormat, CompressionLevel};
+use crate::ui::{VerifyReport, WorkerMessage};
+use crate::{
+    BAD_PASSWORD_MARKER, CANCELLED_MARKER, PASSWORD_REQUIRED_MARKER, ZIP64_THRESHOLD_BYTES,
+    ZIP_PARALLEL_BATCH_BYTES, ZIP_PARALLEL_MAX_FILE_SIZE,
+};
+
+fn build_thread_pool(threads: usize) -> Result<rayon::ThreadPool, String> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+struct FileEntry {
+    src_path: PathBuf,
+    archive_path: String,
+    is_dir: bool,
+    size: u64,
+}
+
+// ---------- Многотомные архивы (.001, .002, .003...) и определение шифрования ----------
+
+pub(crate) struct ParsedVolume {
+    pub(crate) base_path: PathBuf,
+    digits_len: usize,
+    format: ArchiveFormat,
+}
+
+pub(crate) struct InspectedArchive {
+    pub(crate) base_path: PathBuf,
+    pub(crate) format: ArchiveFormat,
+    pub(crate) volumes: Vec<PathBuf>,
+    pub(crate) encrypted: bool,
+}
+
+pub(crate) fn parse_volume_path(path: &Path) -> Option<ParsedVolume> {
+    let file_name = path.file_name()?.to_string_lossy();
+    let dot_pos = file_name.rfind('.')?;
+    let suffix = &file_name[dot_pos + 1..];
+    if suffix.len() < 3 || !suffix.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let part_num: usize = suffix.parse().ok()?;
+    if part_num == 0 {
+        return None;
+    }
+    let base_name = &file_name[..dot_pos];
+    let format = ArchiveFormat::from_name(base_name)?;
+    let base_path = path
+        .parent()
+        .map(|p| p.join(base_name))
+        .unwrap_or_else(|| PathBuf::from(base_name));
+
+    Some(ParsedVolume {
+        base_path,
+        digits_len: suffix.len(),
+        format,
+    })
+}
+
+pub(crate) fn all_belong_to_same_split_archive(paths: &[PathBuf]) -> bool {
+    if paths.len() < 2 {
+        return false;
+    }
+    let Some(first) = parse_volume_path(&paths[0]) else {
+        return false;
+    };
+    paths[1..].iter().all(|p| {
+        parse_volume_path(p)
+            .map(|v| v.base_path == first.base_path)
+            .unwrap_or(false)
+    })
+}
+
+fn volume_part_path(base_path: &Path, part_num: usize, digits_len: usize) -> PathBuf {
+    let mut os = base_path.as_os_str().to_os_string();
+    os.push(format!(".{part_num:0width$}", width = digits_len));
+    PathBuf::from(os)
+}
+
+fn detect_zip_encrypted(volumes: &[PathBuf]) -> bool {
+    let Ok(reader) = MultiVolumeReader::open(volumes) else {
+        return false;
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(reader) else {
+        return false;
+    };
+    let check_limit = archive.len().min(64);
+    for i in 0..check_limit {
+        if let Ok(entry) = archive.by_index_raw(i) {
+            if !entry.is_dir() && entry.encrypted() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn detect_7z_encrypted(volumes: &[PathBuf]) -> bool {
+    let Ok(reader) = MultiVolumeReader::open(volumes) else {
+        return false;
+    };
+    let mut archive = match ArchiveReader::new(reader, Password::empty()) {
+        Ok(a) => a,
+        Err(e) => {
+            let lower = e.to_string().to_ascii_lowercase();
+            return lower.contains("password")
+                || lower.contains("decrypt")
+                || lower.contains("aes")
+                || lower.contains("encrypted");
+        }
+    };
+
+    let mut read_pw_err = false;
+    let res = archive.for_each_entries(|_entry, entry_reader| {
+        let mut buf = [0u8; 1];
+        match entry_reader.read(&mut buf) {
+            Ok(0) => Ok(true),
+            Ok(_) => Ok(false),
+            Err(e) => {
+                let lower = e.to_string().to_ascii_lowercase();
+                if lower.contains("password")
+                    || lower.contains("decrypt")
+                    || lower.contains("aes")
+                    || lower.contains("encrypted")
+                {
+                    read_pw_err = true;
+                }
+                Ok(false)
+            }
+        }
+    });
+
+    if read_pw_err {
+        return true;
+    }
+    if let Err(e) = res {
+        let lower = e.to_string().to_ascii_lowercase();
+        return lower.contains("password")
+            || lower.contains("decrypt")
+            || lower.contains("aes")
+            || lower.contains("encrypted");
+    }
+    false
+}
+
+pub(crate) fn detect_archive_encrypted(volumes: &[PathBuf], format: ArchiveFormat) -> bool {
+    match format {
+        ArchiveFormat::Zip => detect_zip_encrypted(volumes),
+        ArchiveFormat::SevenZ => detect_7z_encrypted(volumes),
+        _ => false,
+    }
+}
+
+pub(crate) fn inspect_archive_candidate(path: &Path) -> Result<Option<InspectedArchive>, String> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+
+    if let Some(parsed) = parse_volume_path(path) {
+        let parent = parsed
+            .base_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."));
+        let base_name = parsed
+            .base_path
+            .file_name()
+            .ok_or_else(|| "Некорректное имя многотомного архива.".to_string())?
+            .to_string_lossy()
+            .to_string();
+        let prefix = format!("{base_name}.");
+
+        let mut found: BTreeMap<usize, PathBuf> = BTreeMap::new();
+        if let Ok(read_dir) = fs::read_dir(parent) {
+            for entry in read_dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.len() == prefix.len() + parsed.digits_len
+                    && name[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                {
+                    let suffix = &name[prefix.len()..];
+                    if suffix.chars().all(|c| c.is_ascii_digit()) {
+                        if let Ok(num) = suffix.parse::<usize>() {
+                            if num >= 1 {
+                                found.insert(num, entry.path());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let max_num = *found.keys().next_back().unwrap_or(&0);
+        if max_num == 0 || !found.contains_key(&1) {
+            let missing_name = format!("{base_name}.{:0width$}", 1, width = parsed.digits_len);
+            return Err(format!("Не найдена первая часть архива: {missing_name}"));
+        }
+
+        let mut ordered = Vec::with_capacity(max_num);
+        for num in 1..=max_num {
+            if let Some(p) = found.get(&num) {
+                ordered.push(p.clone());
+            } else {
+                let missing_name =
+                    format!("{base_name}.{:0width$}", num, width = parsed.digits_len);
+                return Err(format!("Не хватает части архива: {missing_name}"));
+            }
+        }
+
+        let encrypted = detect_archive_encrypted(&ordered, parsed.format);
+        return Ok(Some(InspectedArchive {
+            base_path: parsed.base_path,
+            format: parsed.format,
+            volumes: ordered,
+            encrypted,
+        }));
+    }
+
+    if let Some(fmt) = ArchiveFormat::from_path(path) {
+        let volumes = vec![path.to_path_buf()];
+        let encrypted = detect_archive_encrypted(&volumes, fmt);
+        return Ok(Some(InspectedArchive {
+            base_path: path.to_path_buf(),
+            format: fmt,
+            volumes,
+            encrypted,
+        }));
+    }
+
+    Ok(None)
+}
+
+struct VolumePart {
+    path: PathBuf,
+    start: u64,
+    len: u64,
+}
+
+struct MultiVolumeReader {
+    parts: Vec<VolumePart>,
+    total_len: u64,
+    pos: u64,
+    current_idx: Option<usize>,
+    current_file: Option<File>,
+    current_offset: u64,
+}
+
+impl MultiVolumeReader {
+    fn open(paths: &[PathBuf]) -> io::Result<Self> {
+        let mut parts = Vec::with_capacity(paths.len());
+        let mut offset = 0u64;
+        for p in paths {
+            let len = fs::metadata(p)?.len();
+            parts.push(VolumePart {
+                path: p.clone(),
+                start: offset,
+                len,
+            });
+            offset = offset.saturating_add(len);
+        }
+        Ok(Self {
+            parts,
+            total_len: offset,
+            pos: 0,
+            current_idx: None,
+            current_file: None,
+            current_offset: 0,
+        })
+    }
+
+    fn total_len(&self) -> u64 {
+        self.total_len
+    }
+
+    fn find_part_index(&self, pos: u64) -> Option<usize> {
+        self.parts
+            .iter()
+            .position(|p| pos >= p.start && pos < p.start + p.len)
+    }
+}
+
+impl Read for MultiVolumeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() || self.pos >= self.total_len {
+            return Ok(0);
+        }
+        let Some(idx) = self.find_part_index(self.pos) else {
+            return Ok(0);
+        };
+        let target_offset = self.pos - self.parts[idx].start;
+        let remain_in_part = (self.parts[idx].len - target_offset) as usize;
+        let to_read = buf.len().min(remain_in_part);
+
+        if self.current_idx != Some(idx) {
+            let mut f = File::open(&self.parts[idx].path)?;
+            if target_offset > 0 {
+                f.seek(SeekFrom::Start(target_offset))?;
+            }
+            self.current_file = Some(f);
+            self.current_idx = Some(idx);
+            self.current_offset = target_offset;
+        } else if self.current_offset != target_offset {
+            if let Some(f) = self.current_file.as_mut() {
+                f.seek(SeekFrom::Start(target_offset))?;
+            }
+            self.current_offset = target_offset;
+        }
+
+        let file = self.current_file.as_mut().unwrap();
+        let n = file.read(&mut buf[..to_read])?;
+        self.pos += n as u64;
+        self.current_offset += n as u64;
+        Ok(n)
+    }
+}
+
+impl Seek for MultiVolumeReader {
+    fn seek(&mut self, style: SeekFrom) -> io::Result<u64> {
+        let new_pos: i128 = match style {
+            SeekFrom::Start(offset) => offset as i128,
+            SeekFrom::End(offset) => self.total_len as i128 + offset as i128,
+            SeekFrom::Current(offset) => self.pos as i128 + offset as i128,
+        };
+        if new_pos < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid seek to a negative position",
+            ));
+        }
+        self.pos = new_pos as u64;
+        Ok(self.pos)
+    }
+}
+
+fn temp_archive_path(output_path: &Path) -> PathBuf {
+    let mut os = output_path.as_os_str().to_os_string();
+    os.push(".rustarch_tmp");
+    PathBuf::from(os)
+}
+
+pub(crate) fn cleanup_compress_artifacts(output_path: &Path) {
+    let _ = fs::remove_file(output_path);
+    let _ = fs::remove_file(temp_archive_path(output_path));
+    for idx in 1..10_000usize {
+        let part = volume_part_path(output_path, idx, 3);
+        if part.exists() {
+            let _ = fs::remove_file(&part);
+        } else {
+            break;
+        }
+    }
+}
+
+fn split_file_into_volumes(
+    src_path: &Path,
+    base_output: &Path,
+    part_limit: u64,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(usize, PathBuf), String> {
+    let total_size = fs::metadata(src_path).map_err(|e| e.to_string())?.len();
+    let total_parts = total_size.div_ceil(part_limit).max(1) as usize;
+    let tracker = ProgressTracker::new(total_size, cancel, tx, ctx);
+
+    let mut src = BufReader::with_capacity(
+        4 * 1024 * 1024,
+        File::open(src_path).map_err(|e| e.to_string())?,
+    );
+    let mut buf = vec![0u8; 2 * 1024 * 1024];
+
+    let mut part_idx = 0usize;
+    let mut remaining_total = total_size;
+
+    while remaining_total > 0 {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        part_idx += 1;
+        let part_path = volume_part_path(base_output, part_idx, 3);
+        let part_name = part_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        tracker.set_label(format!(
+            "Разбиение на части ({part_idx}/{total_parts}): {part_name}"
+        ));
+
+        let out_file = File::create(&part_path).map_err(|e| e.to_string())?;
+        let mut dst = BufWriter::with_capacity(2 * 1024 * 1024, out_file);
+        let mut to_copy = remaining_total.min(part_limit);
+
+        while to_copy > 0 {
+            if tracker.is_cancelled() {
+                return Err(CANCELLED_MARKER.to_string());
+            }
+            let chunk_len = (to_copy as usize).min(buf.len());
+            let n = src
+                .read(&mut buf[..chunk_len])
+                .map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            to_copy -= n as u64;
+            remaining_total -= n as u64;
+            tracker.add_bytes(n as u64);
+        }
+        dst.flush().map_err(|e| e.to_string())?;
+    }
+
+    drop(src);
+    let _ = fs::remove_file(src_path);
+    Ok((part_idx, volume_part_path(base_output, 1, 3)))
+}
+
+// ---------- Адаптивные буферы, трекер прогресса (с ETA) и отмена ----------
+
+fn adaptive_buffer_size(file_size: u64) -> usize {
+    if file_size >= 200 * 1024 * 1024 {
+        4 * 1024 * 1024
+    } else if file_size >= 16 * 1024 * 1024 {
+        512 * 1024
+    } else {
+        64 * 1024
+    }
+}
+
+fn is_incompressible_ext(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "mp4"
+            | "mkv"
+            | "avi"
+            | "mov"
+            | "webm"
+            | "jpg"
+            | "jpeg"
+            | "png"
+            | "webp"
+            | "gif"
+            | "heic"
+            | "mp3"
+            | "aac"
+            | "ogg"
+            | "opus"
+            | "flac"
+            | "zip"
+            | "7z"
+            | "rar"
+            | "gz"
+            | "zst"
+            | "lz4"
+            | "xz"
+            | "bz2"
+            | "br"
+            | "apk"
+            | "jar"
+            | "pdf"
+    )
+}
+
+fn is_safe_relative_entry_path(name: &str) -> bool {
+    let p = Path::new(name);
+    if p.is_absolute() {
+        return false;
+    }
+    for comp in p.components() {
+        match comp {
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+struct ProgressTracker {
+    bytes_done: AtomicU64,
+    total_bytes: u64,
+    started: Instant,
+    cancel: Arc<AtomicBool>,
+    last_emit: Mutex<Instant>,
+    label: Mutex<String>,
+    tx: Mutex<Sender<WorkerMessage>>,
+    ctx: egui::Context,
+}
+
+impl ProgressTracker {
+    fn new(
+        total_bytes: u64,
+        cancel: Arc<AtomicBool>,
+        tx: Sender<WorkerMessage>,
+        ctx: egui::Context,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            bytes_done: AtomicU64::new(0),
+            total_bytes,
+            started: Instant::now(),
+            cancel,
+            last_emit: Mutex::new(Instant::now() - Duration::from_secs(1)),
+            label: Mutex::new("Обработка...".to_string()),
+            tx: Mutex::new(tx),
+            ctx,
+        })
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn set_label(&self, text: String) {
+        if let Ok(mut lbl) = self.label.lock() {
+            *lbl = text;
+        }
+        self.emit(false);
+    }
+
+    fn add_bytes(&self, n: u64) {
+        self.bytes_done.fetch_add(n, Ordering::Relaxed);
+        self.emit(false);
+    }
+
+    fn emit(&self, force: bool) {
+        let should_send = if force {
+            true
+        } else if let Ok(mut last) = self.last_emit.lock() {
+            if last.elapsed() >= Duration::from_millis(60) {
+                *last = Instant::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        if !should_send {
+            return;
+        }
+
+        let done = self.bytes_done.load(Ordering::Relaxed);
+        let elapsed = self.started.elapsed().as_secs_f64().max(0.001);
+        let speed_mbps = (done as f64 / (1024.0 * 1024.0)) / elapsed;
+        let fraction = if self.total_bytes > 0 {
+            Some((done as f64 / self.total_bytes as f64) as f32)
+        } else {
+            None
+        };
+        let eta_secs = if self.total_bytes > 0 && done > 0 && elapsed >= 0.4 {
+            let remaining = self.total_bytes.saturating_sub(done) as f64;
+            let bps = done as f64 / elapsed;
+            if bps > 1.0 {
+                Some(remaining / bps)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let status = self
+            .label
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| "Обработка...".to_string());
+
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(WorkerMessage::Progress {
+                fraction,
+                bytes_done: done,
+                total_bytes: self.total_bytes,
+                speed_mbps,
+                eta_secs,
+                status,
+            });
+        }
+        self.ctx.request_repaint();
+    }
+}
+
+struct ProgressReader<R> {
+    inner: R,
+    tracker: Arc<ProgressTracker>,
+}
+
+impl<R: Read> ProgressReader<R> {
+    fn new(inner: R, tracker: Arc<ProgressTracker>) -> Self {
+        Self { inner, tracker }
+    }
+}
+
+impl<R: Read> Read for ProgressReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.tracker.is_cancelled() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED_MARKER));
+        }
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.tracker.add_bytes(n as u64);
+        }
+        Ok(n)
+    }
+}
+
+fn copy_with_progress<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    buf_size: usize,
+    tracker: &ProgressTracker,
+) -> Result<(), String> {
+    let mut buf = vec![0u8; buf_size];
+    loop {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        tracker.add_bytes(n as u64);
+    }
+    Ok(())
+}
+
+// ---------- Многопоточный GZIP (RFC 1952, zlib-rs + управляемый пул потоков) ----------
+
+struct ParallelGzipWriter<W: Write> {
+    inner: W,
+    level: flate2::Compression,
+    chunk_size: usize,
+    batch_limit: usize,
+    current_chunk: Vec<u8>,
+    pending_chunks: Vec<Vec<u8>>,
+    wrote_any: bool,
+    cancel: Arc<AtomicBool>,
+    pool: Arc<rayon::ThreadPool>,
+}
+
+impl<W: Write> ParallelGzipWriter<W> {
+    fn new(
+        inner: W,
+        level: flate2::Compression,
+        threads: usize,
+        pool: Arc<rayon::ThreadPool>,
+        cancel: Arc<AtomicBool>,
+    ) -> Self {
+        let batch_limit = threads.clamp(1, 32);
+        let chunk_size = 1024 * 1024;
+        Self {
+            inner,
+            level,
+            chunk_size,
+            batch_limit,
+            current_chunk: Vec::with_capacity(chunk_size),
+            pending_chunks: Vec::with_capacity(batch_limit),
+            wrote_any: false,
+            cancel,
+            pool,
+        }
+    }
+
+    fn flush_batch(&mut self) -> io::Result<()> {
+        if self.pending_chunks.is_empty() {
+            return Ok(());
+        }
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED_MARKER));
+        }
+
+        let batch = std::mem::take(&mut self.pending_chunks);
+        let level = self.level;
+        let compressed: io::Result<Vec<Vec<u8>>> = self.pool.install(|| {
+            batch
+                .into_par_iter()
+                .map(|raw| {
+                    let mut enc = GzEncoder::new(Vec::with_capacity(raw.len() / 2), level);
+                    enc.write_all(&raw)?;
+                    enc.finish()
+                })
+                .collect()
+        });
+
+        for member in compressed? {
+            self.inner.write_all(&member)?;
+            self.wrote_any = true;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<W> {
+        if !self.current_chunk.is_empty() {
+            let tail = std::mem::take(&mut self.current_chunk);
+            self.pending_chunks.push(tail);
+        }
+        self.flush_batch()?;
+        if !self.wrote_any {
+            let enc = GzEncoder::new(Vec::new(), self.level);
+            let empty_member = enc.finish()?;
+            self.inner.write_all(&empty_member)?;
+        }
+        self.inner.flush()?;
+        Ok(self.inner)
+    }
+}
+
+impl<W: Write> Write for ParallelGzipWriter<W> {
+    fn write(&mut self, mut buf: &[u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, CANCELLED_MARKER));
+        }
+        let total = buf.len();
+        while !buf.is_empty() {
+            let space = self.chunk_size - self.current_chunk.len();
+            let take = space.min(buf.len());
+            self.current_chunk.extend_from_slice(&buf[..take]);
+            buf = &buf[take..];
+
+            if self.current_chunk.len() == self.chunk_size {
+                let full =
+                    std::mem::replace(&mut self.current_chunk, Vec::with_capacity(self.chunk_size));
+                self.pending_chunks.push(full);
+                if self.pending_chunks.len() >= self.batch_limit {
+                    self.flush_batch()?;
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+// ---------- Классификация ошибок паролей ----------
+
+fn map_zip_open_err(err: zip::result::ZipError, has_password: bool) -> String {
+    match err {
+        zip::result::ZipError::InvalidPassword => BAD_PASSWORD_MARKER.to_string(),
+        zip::result::ZipError::UnsupportedArchive(msg)
+            if msg.to_ascii_lowercase().contains("password") =>
+        {
+            if has_password {
+                BAD_PASSWORD_MARKER.to_string()
+            } else {
+                PASSWORD_REQUIRED_MARKER.to_string()
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
+fn classify_7z_error(msg: &str, has_password: bool, on_header: bool) -> String {
+    let lower = msg.to_ascii_lowercase();
+    let explicit_pw = lower.contains("password")
+        || lower.contains("decrypt")
+        || lower.contains("aes")
+        || lower.contains("encrypted");
+
+    if explicit_pw {
+        return if has_password {
+            BAD_PASSWORD_MARKER.to_string()
+        } else {
+            PASSWORD_REQUIRED_MARKER.to_string()
+        };
+    }
+
+    if has_password {
+        let likely_bad_pw = on_header
+            || lower.contains("checksum")
+            || lower.contains("crc")
+            || lower.contains("corrupt")
+            || lower.contains("invalid")
+            || lower.contains("lzma")
+            || lower.contains("eof")
+            || lower.contains("stream")
+            || lower.contains("bad");
+        if likely_bad_pw {
+            return BAD_PASSWORD_MARKER.to_string();
+        }
+    }
+
+    msg.to_string()
+}
+
+// ---------- Логика сжатия, распаковки и проверки целостности ----------
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_compress(
+    inputs: &[PathBuf],
+    output_path: &Path,
+    format: ArchiveFormat,
+    level: CompressionLevel,
+    split_bytes: Option<u64>,
+    password: Option<&str>,
+    smart_skip_media_zip: bool,
+    verify_after_compress: bool,
+    threads: usize,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(String, PathBuf, Option<VerifyReport>), String> {
+    let pool = Arc::new(build_thread_pool(threads)?);
+
+    let scan_tracker = ProgressTracker::new(0, Arc::clone(&cancel), tx.clone(), ctx.clone());
+    scan_tracker.set_label("Сканирование файлов...".to_string());
+    scan_tracker.emit(true);
+
+    let entries = collect_entries(inputs, &pool, &cancel)?;
+    if entries.is_empty() {
+        return Err("Нет файлов для сжатия.".to_string());
+    }
+
+    let raw_size: u64 = entries.iter().map(|e| e.size).sum();
+    let tracker = ProgressTracker::new(raw_size, Arc::clone(&cancel), tx.clone(), ctx.clone());
+
+    let work_path = if split_bytes.is_some() {
+        temp_archive_path(output_path)
+    } else {
+        output_path.to_path_buf()
+    };
+
+    match format {
+        ArchiveFormat::Zip => compress_zip_parallel(
+            &entries,
+            &work_path,
+            level,
+            password,
+            smart_skip_media_zip,
+            threads,
+            &pool,
+            &tracker,
+        )?,
+        ArchiveFormat::SevenZ => {
+            compress_7z(&entries, &work_path, level, password, threads, &tracker)?
+        }
+        ArchiveFormat::TarZst => compress_tar_zst(&entries, &work_path, level, threads, &tracker)?,
+        ArchiveFormat::TarXz => compress_tar_xz(&entries, &work_path, level, threads, &tracker)?,
+        ArchiveFormat::TarBr => compress_tar_br(&entries, &work_path, level, &tracker)?,
+        ArchiveFormat::TarGz => compress_tar_gz(
+            &entries,
+            &work_path,
+            level,
+            threads,
+            Arc::clone(&pool),
+            &tracker,
+            Arc::clone(&cancel),
+        )?,
+        ArchiveFormat::TarLz4 => compress_tar_lz4(&entries, &work_path, &tracker)?,
+        ArchiveFormat::Tar => compress_tar(&entries, &work_path, &tracker)?,
+        ArchiveFormat::TarBz2 => {
+            return Err("Формат .tar.bz2 поддерживается только для распаковки.".to_string());
+        }
+    }
+
+    let out_size = fs::metadata(&work_path).map(|m| m.len()).unwrap_or(0);
+    let ratio = if raw_size > 0 {
+        let diff = ((out_size as f64 / raw_size as f64) - 1.0) * 100.0;
+        format!(" ({:+.1}%)", diff)
+    } else {
+        String::new()
+    };
+
+    let (mut summary_detail, final_path, produced_volumes) = if let Some(limit) = split_bytes {
+        if out_size <= limit {
+            if output_path.exists() {
+                let _ = fs::remove_file(output_path);
+            }
+            fs::rename(&work_path, output_path).map_err(|e| e.to_string())?;
+            (
+                format!(
+                    "{} -> {}{} • уместился в 1 файл",
+                    format_bytes(raw_size),
+                    format_bytes(out_size),
+                    ratio
+                ),
+                output_path.to_path_buf(),
+                vec![output_path.to_path_buf()],
+            )
+        } else {
+            let (parts_count, first_part) = split_file_into_volumes(
+                &work_path,
+                output_path,
+                limit,
+                Arc::clone(&cancel),
+                tx.clone(),
+                ctx.clone(),
+            )?;
+            let vols = (1..=parts_count)
+                .map(|i| volume_part_path(output_path, i, 3))
+                .collect();
+            (
+                format!(
+                    "{} -> {}{} • частей: {parts_count}",
+                    format_bytes(raw_size),
+                    format_bytes(out_size),
+                    ratio
+                ),
+                first_part,
+                vols,
+            )
+        }
+    } else {
+        (
+            format!(
+                "{} -> {}{}",
+                format_bytes(raw_size),
+                format_bytes(out_size),
+                ratio
+            ),
+            output_path.to_path_buf(),
+            vec![output_path.to_path_buf()],
+        )
+    };
+
+    let verify_report = if verify_after_compress {
+        let verify_started = Instant::now();
+        let (entries_count, checked_bytes) =
+            run_verify(&produced_volumes, format, password, threads, cancel, tx, ctx).map_err(
+                |err| {
+                    if err.contains(CANCELLED_MARKER) {
+                        err
+                    } else {
+                        format!("Автопроверка выявила повреждение архива: {err}")
+                    }
+                },
+            )?;
+        let archive_name = output_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| output_path.display().to_string());
+        summary_detail.push_str(" • целостность ОК");
+        Some(VerifyReport {
+            title: "Автопроверка целостности".to_string(),
+            headline: "Автоматическая проверка не выявила нарушений и повреждений.".to_string(),
+            archive_name,
+            format_label: format.short_label().to_string(),
+            parts_count: produced_volumes.len(),
+            entries_count,
+            checked_bytes,
+            elapsed_secs: verify_started.elapsed().as_secs_f64(),
+        })
+    } else {
+        None
+    };
+
+    Ok((summary_detail, final_path, verify_report))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_extract(
+    volumes: &[PathBuf],
+    extract_dir: &Path,
+    format: ArchiveFormat,
+    password: Option<&str>,
+    delete_source_after_extract: bool,
+    threads: usize,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<String, String> {
+    let pool = build_thread_pool(threads)?;
+
+    let res = match format {
+        ArchiveFormat::Zip => {
+            extract_zip_parallel(volumes, extract_dir, password, &pool, cancel, tx, ctx)
+        }
+        ArchiveFormat::SevenZ => extract_7z(volumes, extract_dir, password, cancel, tx, ctx),
+        ArchiveFormat::TarZst
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarBr
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarLz4
+        | ArchiveFormat::Tar
+        | ArchiveFormat::TarBz2 => {
+            extract_tar_stream(volumes, extract_dir, format, cancel, tx, ctx)
+        }
+    };
+
+    match res {
+        Ok(()) => {
+            let mut summary = format!("Распаковано в {}", extract_dir.display());
+            if delete_source_after_extract {
+                let mut deleted = 0usize;
+                let mut failed = 0usize;
+                for vol in volumes {
+                    match fs::remove_file(vol) {
+                        Ok(()) => deleted += 1,
+                        Err(_) => failed += 1,
+                    }
+                }
+                if failed == 0 && deleted > 0 {
+                    if deleted > 1 {
+                        summary.push_str(&format!(" • исходные части удалены ({deleted})"));
+                    } else {
+                        summary.push_str(" • исходный архив удалён");
+                    }
+                } else if failed > 0 {
+                    summary.push_str(" • не удалось удалить исходный архив (файл занят)");
+                }
+            }
+            Ok(summary)
+        }
+        Err(err)
+            if err.contains(CANCELLED_MARKER)
+                || err.contains(PASSWORD_REQUIRED_MARKER)
+                || err.contains(BAD_PASSWORD_MARKER) =>
+        {
+            Err(err)
+        }
+        Err(err) if volumes.len() > 1 => Err(format!(
+            "{err} (Проверь, что все части архива .001, .002... скачаны в одну папку)"
+        )),
+        Err(err) => Err(err),
+    }
+}
+
+pub(crate) fn run_verify(
+    volumes: &[PathBuf],
+    format: ArchiveFormat,
+    password: Option<&str>,
+    threads: usize,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(usize, u64), String> {
+    let pool = build_thread_pool(threads)?;
+
+    let res = match format {
+        ArchiveFormat::Zip => verify_zip_parallel(volumes, password, &pool, cancel, tx, ctx),
+        ArchiveFormat::SevenZ => verify_7z(volumes, password, cancel, tx, ctx),
+        ArchiveFormat::TarZst
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarBr
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarLz4
+        | ArchiveFormat::Tar
+        | ArchiveFormat::TarBz2 => verify_tar_stream(volumes, format, cancel, tx, ctx),
+    };
+
+    match res {
+        Ok(stats) => Ok(stats),
+        Err(err)
+            if err.contains(CANCELLED_MARKER)
+                || err.contains(PASSWORD_REQUIRED_MARKER)
+                || err.contains(BAD_PASSWORD_MARKER) =>
+        {
+            Err(err)
+        }
+        Err(err) if volumes.len() > 1 => Err(format!(
+            "Нарушена целостность: {err} (Проверь, что все части .001, .002... скачаны полностью)"
+        )),
+        Err(err) => Err(format!("Нарушена целостность архива: {err}")),
+    }
+}
+
+pub(crate) fn compute_paths_total_size(
+    paths: &[PathBuf],
+    expected_gen: u64,
+    current_gen: &AtomicU64,
+) -> Option<u64> {
+    let mut total = 0u64;
+    for path in paths {
+        if current_gen.load(Ordering::Relaxed) != expected_gen {
+            return None;
+        }
+        if path.is_file() {
+            if let Ok(meta) = fs::metadata(path) {
+                total = total.saturating_add(meta.len());
+            }
+        } else if path.is_dir() {
+            for entry in WalkDir::new(path).into_iter().flatten() {
+                if current_gen.load(Ordering::Relaxed) != expected_gen {
+                    return None;
+                }
+                if entry.file_type().is_file() {
+                    if let Ok(meta) = entry.metadata() {
+                        total = total.saturating_add(meta.len());
+                    }
+                }
+            }
+        }
+    }
+    Some(total)
+}
+
+fn collect_entries(
+    inputs: &[PathBuf],
+    pool: &rayon::ThreadPool,
+    cancel: &AtomicBool,
+) -> Result<Vec<FileEntry>, String> {
+    let nested: Result<Vec<Vec<FileEntry>>, String> = pool.install(|| {
+        inputs
+            .par_iter()
+            .map(|input| {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(CANCELLED_MARKER.to_string());
+                }
+                let mut local = Vec::new();
+                if input.is_file() {
+                    let name = input
+                        .file_name()
+                        .ok_or_else(|| format!("Некорректное имя файла: {}", input.display()))?
+                        .to_string_lossy()
+                        .into_owned();
+                    let size = fs::metadata(input).map(|m| m.len()).unwrap_or(0);
+                    local.push(FileEntry {
+                        src_path: input.clone(),
+                        archive_path: name,
+                        is_dir: false,
+                        size,
+                    });
+                } else if input.is_dir() {
+                    let base = input.parent().unwrap_or(input);
+                    for entry_res in WalkDir::new(input) {
+                        if cancel.load(Ordering::Relaxed) {
+                            return Err(CANCELLED_MARKER.to_string());
+                        }
+                        let entry = entry_res.map_err(|e| e.to_string())?;
+                        let path = entry.path();
+                        let rel = path
+                            .strip_prefix(base)
+                            .unwrap_or(path)
+                            .to_string_lossy()
+                            .replace('\\', "/");
+                        if rel.is_empty() {
+                            continue;
+                        }
+                        let is_dir = entry.file_type().is_dir();
+                        let size = if is_dir {
+                            0
+                        } else {
+                            entry.metadata().map(|m| m.len()).unwrap_or(0)
+                        };
+                        local.push(FileEntry {
+                            src_path: path.to_path_buf(),
+                            archive_path: rel,
+                            is_dir,
+                            size,
+                        });
+                    }
+                }
+                Ok(local)
+            })
+            .collect()
+    });
+
+    Ok(nested?.into_iter().flatten().collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flush_parallel_zip_batch(
+    batch: &mut Vec<&FileEntry>,
+    writer: &mut zip::ZipWriter<BufWriter<File>>,
+    level: CompressionLevel,
+    use_zip64_globally: bool,
+    done_counter: &Arc<AtomicUsize>,
+    total_items: usize,
+    threads: usize,
+    pool: &rayon::ThreadPool,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+
+    let compressed_entries: Result<Vec<Cursor<Vec<u8>>>, String> = pool.install(|| {
+        batch
+            .par_iter()
+            .map(|item| {
+                if tracker.is_cancelled() {
+                    return Err(CANCELLED_MARKER.to_string());
+                }
+                let opts = SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .compression_level(Some(level.zip_level()))
+                    .large_file(use_zip64_globally || item.size >= ZIP64_THRESHOLD_BYTES);
+
+                let mut mini_writer = zip::ZipWriter::new(Cursor::new(Vec::with_capacity(
+                    (item.size as usize / 2).clamp(1024, 4 * 1024 * 1024),
+                )));
+                mini_writer
+                    .start_file(&item.archive_path, opts)
+                    .map_err(|e| e.to_string())?;
+
+                let mut f = File::open(&item.src_path).map_err(|e| e.to_string())?;
+                let buf_sz = adaptive_buffer_size(item.size);
+                copy_with_progress(&mut f, &mut mini_writer, buf_sz, tracker)?;
+
+                let mut cursor = mini_writer.finish().map_err(|e| e.to_string())?;
+                cursor.set_position(0);
+
+                let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+                tracker.set_label(format!(
+                    "ZIP [{threads} потоков] ({done}/{total_items}): {}",
+                    item.archive_path
+                ));
+                Ok(cursor)
+            })
+            .collect()
+    });
+
+    batch.clear();
+
+    for cursor in compressed_entries? {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let mut mini_archive = zip::ZipArchive::new(cursor).map_err(|e| e.to_string())?;
+        let zip_file = mini_archive.by_index(0).map_err(|e| e.to_string())?;
+        writer.raw_copy_file(zip_file).map_err(|e| e.to_string())?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compress_zip_parallel(
+    entries: &[FileEntry],
+    output_path: &Path,
+    level: CompressionLevel,
+    password: Option<&str>,
+    smart_skip_media: bool,
+    threads: usize,
+    pool: &rayon::ThreadPool,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    let clean_password = password.filter(|p| !p.is_empty());
+    let out_file = File::create(output_path).map_err(|e| e.to_string())?;
+    let buffered_out = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+    let mut writer = zip::ZipWriter::new(buffered_out);
+
+    let use_zip64_globally = tracker.total_bytes >= ZIP64_THRESHOLD_BYTES;
+    let total_items = entries.len().max(1);
+    let done_counter = Arc::new(AtomicUsize::new(0));
+
+    let mut parallel_batch: Vec<&FileEntry> = Vec::with_capacity(threads * 2);
+    let mut batch_bytes: u64 = 0;
+
+    for item in entries {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        if item.src_path == output_path {
+            continue;
+        }
+
+        if item.is_dir {
+            let dir_name = if item.archive_path.ends_with('/') {
+                item.archive_path.clone()
+            } else {
+                format!("{}/", item.archive_path)
+            };
+            let dir_opts = SimpleFileOptions::default().large_file(use_zip64_globally);
+            writer
+                .add_directory(dir_name, dir_opts)
+                .map_err(|e| e.to_string())?;
+            done_counter.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+
+        let skip_compress = smart_skip_media && is_incompressible_ext(&item.src_path);
+        let can_parallel =
+            clean_password.is_none() && !skip_compress && item.size <= ZIP_PARALLEL_MAX_FILE_SIZE;
+
+        if can_parallel {
+            parallel_batch.push(item);
+            batch_bytes += item.size;
+            if parallel_batch.len() >= threads * 2 || batch_bytes >= ZIP_PARALLEL_BATCH_BYTES {
+                flush_parallel_zip_batch(
+                    &mut parallel_batch,
+                    &mut writer,
+                    level,
+                    use_zip64_globally,
+                    &done_counter,
+                    total_items,
+                    threads,
+                    pool,
+                    tracker,
+                )?;
+                batch_bytes = 0;
+            }
+        } else {
+            flush_parallel_zip_batch(
+                &mut parallel_batch,
+                &mut writer,
+                level,
+                use_zip64_globally,
+                &done_counter,
+                total_items,
+                threads,
+                pool,
+                tracker,
+            )?;
+            batch_bytes = 0;
+
+            let large_file = use_zip64_globally || item.size >= ZIP64_THRESHOLD_BYTES;
+            let base_options = if skip_compress {
+                SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Stored)
+                    .large_file(large_file)
+            } else {
+                SimpleFileOptions::default()
+                    .compression_method(CompressionMethod::Deflated)
+                    .compression_level(Some(level.zip_level()))
+                    .large_file(large_file)
+            };
+            let options = if let Some(pw) = clean_password {
+                base_options.with_aes_encryption(zip::AesMode::Aes256, pw)
+            } else {
+                base_options
+            };
+
+            let done = done_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            let enc_tag = if clean_password.is_some() {
+                " [AES-256]"
+            } else {
+                ""
+            };
+            let tag = if skip_compress { " [без сжатия]" } else { "" };
+            tracker.set_label(format!(
+                "ZIP ({done}/{total_items}){enc_tag}{tag}: {}",
+                item.archive_path
+            ));
+
+            writer
+                .start_file(&item.archive_path, options)
+                .map_err(|e| e.to_string())?;
+            let mut f = File::open(&item.src_path).map_err(|e| e.to_string())?;
+            let buf_sz = adaptive_buffer_size(item.size);
+            copy_with_progress(&mut f, &mut writer, buf_sz, tracker)?;
+        }
+    }
+
+    flush_parallel_zip_batch(
+        &mut parallel_batch,
+        &mut writer,
+        level,
+        use_zip64_globally,
+        &done_counter,
+        total_items,
+        threads,
+        pool,
+        tracker,
+    )?;
+
+    let mut out = writer.finish().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn compress_7z(
+    entries: &[FileEntry],
+    output_path: &Path,
+    level: CompressionLevel,
+    password: Option<&str>,
+    threads: usize,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    let clean_password = password.filter(|p| !p.is_empty());
+    let mut writer = ArchiveWriter::create(output_path).map_err(|e| e.to_string())?;
+    let threads_u32 = threads.max(1) as u32;
+    let lzma_opts = Lzma2Options::from_level_mt(level.sevenz_level(), threads_u32, 16 * 1024 * 1024);
+    if let Some(pw) = clean_password {
+        writer.set_content_methods(vec![
+            sevenz_rust2::encoder_options::AesEncoderOptions::new(Password::from(pw)).into(),
+            lzma_opts.into(),
+        ]);
+    } else {
+        writer.set_content_methods(vec![lzma_opts.into()]);
+    }
+
+    let total_items = entries.len().max(1);
+    let enc_tag = if clean_password.is_some() {
+        " [AES-256]"
+    } else {
+        ""
+    };
+
+    for (idx, item) in entries.iter().enumerate() {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        if item.src_path == output_path {
+            continue;
+        }
+        tracker.set_label(format!(
+            "7Z [{threads_u32} потоков]{enc_tag} ({}/{total_items}): {}",
+            idx + 1,
+            item.archive_path
+        ));
+        let entry = ArchiveEntry::from_path(&item.src_path, item.archive_path.clone());
+        if item.is_dir {
+            writer
+                .push_archive_entry(entry, None::<io::Empty>)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let f = File::open(&item.src_path).map_err(|e| e.to_string())?;
+            let buf_sz = adaptive_buffer_size(item.size);
+            let reader =
+                BufReader::with_capacity(buf_sz, ProgressReader::new(f, Arc::clone(tracker)));
+            writer
+                .push_archive_entry(entry, Some(reader))
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn append_entries_to_tar<W: Write>(
+    tar_builder: &mut tar::Builder<W>,
+    entries: &[FileEntry],
+    output_path: &Path,
+    format_tag: &str,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    let total_items = entries.len().max(1);
+
+    for (idx, item) in entries.iter().enumerate() {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        if item.src_path == output_path {
+            continue;
+        }
+        tracker.set_label(format!(
+            "{format_tag} ({}/{total_items}): {}",
+            idx + 1,
+            item.archive_path
+        ));
+
+        if item.is_dir {
+            tar_builder
+                .append_dir(&item.archive_path, &item.src_path)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let meta = fs::metadata(&item.src_path).map_err(|e| e.to_string())?;
+            let f = File::open(&item.src_path).map_err(|e| e.to_string())?;
+            let buf_sz = adaptive_buffer_size(meta.len());
+            let reader =
+                BufReader::with_capacity(buf_sz, ProgressReader::new(f, Arc::clone(tracker)));
+
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&meta);
+            header.set_size(meta.len());
+            tar_builder
+                .append_data(&mut header, &item.archive_path, reader)
+                .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn compress_tar_zst(
+    entries: &[FileEntry],
+    output_path: &Path,
+    level: CompressionLevel,
+    threads: usize,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    let out_file = File::create(output_path).map_err(|e| e.to_string())?;
+    let buffered_out = BufWriter::with_capacity(2 * 1024 * 1024, out_file);
+    let mut encoder = zstd::stream::write::Encoder::new(buffered_out, level.zstd_level())
+        .map_err(|e| e.to_string())?;
+
+    let threads_u32 = threads.max(1) as u32;
+    encoder.multithread(threads_u32).map_err(|e| e.to_string())?;
+
+    let mut tar_builder = tar::Builder::new(encoder);
+    let tag = format!("TAR.ZST [{threads_u32} потоков]");
+    append_entries_to_tar(&mut tar_builder, entries, output_path, &tag, tracker)?;
+
+    let encoder = tar_builder.into_inner().map_err(|e| e.to_string())?;
+    let mut out = encoder.finish().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn compress_tar_xz(
+    entries: &[FileEntry],
+    output_path: &Path,
+    level: CompressionLevel,
+    threads: usize,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    let out_file = File::create(output_path).map_err(|e| e.to_string())?;
+    let buffered_out = BufWriter::with_capacity(2 * 1024 * 1024, out_file);
+
+    let threads_u32 = threads.max(1) as u32;
+    let mut opts = lzma_rust2::XzOptions::with_preset(level.xz_level());
+    opts.set_block_size(NonZeroU64::new(16 * 1024 * 1024));
+    let encoder =
+        lzma_rust2::XzWriterMt::new(buffered_out, opts, threads_u32).map_err(|e| e.to_string())?;
+
+    let mut tar_builder = tar::Builder::new(encoder);
+    let tag = format!("TAR.XZ [{threads_u32} потоков]");
+    append_entries_to_tar(&mut tar_builder, entries, output_path, &tag, tracker)?;
+
+    let encoder = tar_builder.into_inner().map_err(|e| e.to_string())?;
+    let mut out = encoder.finish().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn compress_tar_br(
+    entries: &[FileEntry],
+    output_path: &Path,
+    level: CompressionLevel,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    let out_file = File::create(output_path).map_err(|e| e.to_string())?;
+    let buffered_out = BufWriter::with_capacity(2 * 1024 * 1024, out_file);
+    let encoder =
+        brotli::CompressorWriter::new(buffered_out, 64 * 1024, level.brotli_level(), 22);
+
+    let mut tar_builder = tar::Builder::new(encoder);
+    append_entries_to_tar(&mut tar_builder, entries, output_path, "TAR.BR", tracker)?;
+
+    let encoder = tar_builder.into_inner().map_err(|e| e.to_string())?;
+    let mut out = encoder.into_inner();
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn compress_tar_gz(
+    entries: &[FileEntry],
+    output_path: &Path,
+    level: CompressionLevel,
+    threads: usize,
+    pool: Arc<rayon::ThreadPool>,
+    tracker: &Arc<ProgressTracker>,
+    cancel: Arc<AtomicBool>,
+) -> Result<(), String> {
+    let out_file = File::create(output_path).map_err(|e| e.to_string())?;
+    let buffered_out = BufWriter::with_capacity(2 * 1024 * 1024, out_file);
+    let gz = ParallelGzipWriter::new(
+        buffered_out,
+        flate2::Compression::new(level.gzip_level()),
+        threads,
+        pool,
+        cancel,
+    );
+
+    let mut tar_builder = tar::Builder::new(gz);
+    let tag = format!("TAR.GZ [{threads} потоков]");
+    append_entries_to_tar(&mut tar_builder, entries, output_path, &tag, tracker)?;
+
+    let gz = tar_builder.into_inner().map_err(|e| e.to_string())?;
+    let mut out = gz.finish().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn compress_tar_lz4(
+    entries: &[FileEntry],
+    output_path: &Path,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    let out_file = File::create(output_path).map_err(|e| e.to_string())?;
+    let buffered_out = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+    let encoder = lz4_flex::frame::FrameEncoder::new(buffered_out);
+
+    let mut tar_builder = tar::Builder::new(encoder);
+    append_entries_to_tar(&mut tar_builder, entries, output_path, "TAR.LZ4", tracker)?;
+
+    let encoder = tar_builder.into_inner().map_err(|e| e.to_string())?;
+    let mut out = encoder.finish().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn compress_tar(
+    entries: &[FileEntry],
+    output_path: &Path,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    let out_file = File::create(output_path).map_err(|e| e.to_string())?;
+    let buffered_out = BufWriter::with_capacity(4 * 1024 * 1024, out_file);
+    let mut tar_builder = tar::Builder::new(buffered_out);
+    append_entries_to_tar(&mut tar_builder, entries, output_path, "TAR", tracker)?;
+
+    let mut out = tar_builder.into_inner().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn precheck_zip_password(
+    archive: &mut zip::ZipArchive<MultiVolumeReader>,
+    encrypted_files: &[(usize, u64)],
+    password: Option<&str>,
+) -> Result<(), String> {
+    if encrypted_files.is_empty() {
+        return Ok(());
+    }
+    let Some(pw) = password else {
+        return Err(PASSWORD_REQUIRED_MARKER.to_string());
+    };
+
+    let &(test_idx, test_size) = encrypted_files
+        .iter()
+        .filter(|(_, sz)| *sz > 0)
+        .min_by_key(|(_, sz)| *sz)
+        .unwrap_or(&encrypted_files[0]);
+
+    let mut entry = archive
+        .by_index_decrypt(test_idx, pw.as_bytes())
+        .map_err(|e| map_zip_open_err(e, true))?;
+
+    let check_res = if test_size <= 16 * 1024 * 1024 {
+        io::copy(&mut entry, &mut io::sink())
+    } else {
+        io::copy(&mut entry.take(64 * 1024), &mut io::sink())
+    };
+
+    if check_res.is_err() {
+        return Err(BAD_PASSWORD_MARKER.to_string());
+    }
+
+    Ok(())
+}
+
+fn extract_zip_parallel(
+    volumes: &[PathBuf],
+    extract_dir: &Path,
+    password: Option<&str>,
+    pool: &rayon::ThreadPool,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(), String> {
+    let mut dirs_to_create: Vec<PathBuf> = Vec::new();
+    let mut file_indices: Vec<(usize, bool)> = Vec::new();
+    let mut encrypted_files: Vec<(usize, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    {
+        let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+        for i in 0..archive.len() {
+            let entry = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+            let Some(enclosed) = entry.enclosed_name() else {
+                continue;
+            };
+            let out_path = extract_dir.join(enclosed);
+            if entry.is_dir() {
+                dirs_to_create.push(out_path);
+            } else {
+                if let Some(parent) = out_path.parent() {
+                    dirs_to_create.push(parent.to_path_buf());
+                }
+                let is_enc = entry.encrypted();
+                let sz = entry.size();
+                if is_enc {
+                    encrypted_files.push((i, sz));
+                }
+                total_bytes += sz;
+                file_indices.push((i, is_enc));
+            }
+        }
+
+        // Проверяем пароль до создания папки, чтобы не оставлять мусор на диске при опечатке
+        precheck_zip_password(&mut archive, &encrypted_files, password)?;
+    }
+
+    let dir_existed_before = extract_dir.exists();
+    fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
+    for d in dirs_to_create {
+        fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    }
+
+    let tracker = ProgressTracker::new(total_bytes, cancel, tx, ctx);
+    let total_files = file_indices.len().max(1);
+    let done_files = Arc::new(AtomicUsize::new(0));
+
+    let extract_res: Result<(), String> = pool.install(|| {
+        file_indices.par_iter().try_for_each_init(
+            || -> Result<zip::ZipArchive<MultiVolumeReader>, String> {
+                let r = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+                zip::ZipArchive::new(r).map_err(|e| e.to_string())
+            },
+            |archive_res, &(idx, is_encrypted)| -> Result<(), String> {
+                if tracker.is_cancelled() {
+                    return Err(CANCELLED_MARKER.to_string());
+                }
+                let archive = archive_res.as_mut().map_err(|e| e.clone())?;
+                let mut entry = if is_encrypted {
+                    let pw = password.ok_or_else(|| PASSWORD_REQUIRED_MARKER.to_string())?;
+                    archive
+                        .by_index_decrypt(idx, pw.as_bytes())
+                        .map_err(|e| map_zip_open_err(e, true))?
+                } else {
+                    archive
+                        .by_index(idx)
+                        .map_err(|e| map_zip_open_err(e, false))?
+                };
+
+                let Some(enclosed) = entry.enclosed_name() else {
+                    return Ok(());
+                };
+                let completed = done_files.fetch_add(1, Ordering::Relaxed) + 1;
+                tracker.set_label(format!(
+                    "Распаковка ZIP ({completed}/{total_files}): {}",
+                    entry.name()
+                ));
+
+                let out_path = extract_dir.join(enclosed);
+                let out_file = File::create(&out_path).map_err(|e| e.to_string())?;
+                let buf_sz = adaptive_buffer_size(entry.size());
+                let mut out_writer = BufWriter::with_capacity(buf_sz, out_file);
+                if let Err(err) = copy_with_progress(&mut entry, &mut out_writer, buf_sz, &tracker)
+                {
+                    if err.contains(CANCELLED_MARKER) {
+                        return Err(err);
+                    }
+                    if is_encrypted {
+                        return Err(BAD_PASSWORD_MARKER.to_string());
+                    }
+                    return Err(err);
+                }
+                out_writer.flush().map_err(|e| e.to_string())?;
+                Ok(())
+            },
+        )
+    });
+
+    if let Err(err) = extract_res {
+        if (err.contains(BAD_PASSWORD_MARKER)
+            || err.contains(PASSWORD_REQUIRED_MARKER)
+            || err.contains(CANCELLED_MARKER))
+            && !dir_existed_before
+        {
+            let _ = fs::remove_dir_all(extract_dir);
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+fn extract_7z(
+    volumes: &[PathBuf],
+    extract_dir: &Path,
+    password: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(), String> {
+    let has_password = password.is_some();
+    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
+
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let mut archive = match ArchiveReader::new(reader, pw) {
+        Ok(a) => a,
+        Err(e) => return Err(classify_7z_error(&e.to_string(), has_password, true)),
+    };
+
+    let dir_existed_before = extract_dir.exists();
+    fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
+
+    let tracker = ProgressTracker::new(0, cancel, tx, ctx);
+    let mut count = 0usize;
+
+    let res = archive.for_each_entries(|entry, entry_reader| {
+        if tracker.is_cancelled() {
+            return Ok(false);
+        }
+        if !is_safe_relative_entry_path(entry.name()) {
+            return Ok(true);
+        }
+        count += 1;
+        tracker.set_label(format!(
+            "Распаковка 7Z (файлов: {count}): {}",
+            entry.name()
+        ));
+        let dest = extract_dir.join(entry.name());
+        let mut pr = ProgressReader::new(entry_reader, Arc::clone(&tracker));
+        sevenz_rust2::default_entry_extract_fn(entry, &mut pr, &dest)
+    });
+
+    if tracker.is_cancelled() {
+        if !dir_existed_before {
+            let _ = fs::remove_dir_all(extract_dir);
+        }
+        return Err(CANCELLED_MARKER.to_string());
+    }
+
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let classified = classify_7z_error(&e.to_string(), has_password, false);
+            if (classified.contains(BAD_PASSWORD_MARKER)
+                || classified.contains(PASSWORD_REQUIRED_MARKER))
+                && !dir_existed_before
+            {
+                let _ = fs::remove_dir_all(extract_dir);
+            }
+            Err(classified)
+        }
+    }
+}
+
+fn extract_tar_stream(
+    volumes: &[PathBuf],
+    extract_dir: &Path,
+    format: ArchiveFormat,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(), String> {
+    fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let total_size = reader.total_len();
+    let tracker = ProgressTracker::new(total_size, cancel, tx, ctx);
+
+    let buf_sz = adaptive_buffer_size(total_size);
+    let progress_reader =
+        BufReader::with_capacity(buf_sz, ProgressReader::new(reader, Arc::clone(&tracker)));
+
+    match format {
+        ArchiveFormat::TarZst => {
+            let decoder = zstd::stream::read::Decoder::new(progress_reader)
+                .map_err(|e| e.to_string())?;
+            unpack_tar_entries(decoder, extract_dir, "TAR.ZST", &tracker)
+        }
+        ArchiveFormat::TarXz => {
+            let decoder = lzma_rust2::XzReader::new(progress_reader, true);
+            unpack_tar_entries(decoder, extract_dir, "TAR.XZ", &tracker)
+        }
+        ArchiveFormat::TarBr => {
+            let decoder = brotli::Decompressor::new(progress_reader, 64 * 1024);
+            unpack_tar_entries(decoder, extract_dir, "TAR.BR", &tracker)
+        }
+        ArchiveFormat::TarGz => {
+            let decoder = MultiGzDecoder::new(progress_reader);
+            unpack_tar_entries(decoder, extract_dir, "TAR.GZ", &tracker)
+        }
+        ArchiveFormat::TarLz4 => {
+            let decoder = lz4_flex::frame::FrameDecoder::new(progress_reader);
+            unpack_tar_entries(decoder, extract_dir, "TAR.LZ4", &tracker)
+        }
+        ArchiveFormat::Tar => unpack_tar_entries(progress_reader, extract_dir, "TAR", &tracker),
+        ArchiveFormat::TarBz2 => {
+            let decoder = bzip2::read::MultiBzDecoder::new(progress_reader);
+            unpack_tar_entries(decoder, extract_dir, "TAR.BZ2", &tracker)
+        }
+        _ => Err("Неподдерживаемый потоковый формат.".to_string()),
+    }
+}
+
+fn unpack_tar_entries<R: Read>(
+    decoder: R,
+    extract_dir: &Path,
+    tag: &str,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    let mut archive = tar::Archive::new(decoder);
+    let mut count = 0usize;
+
+    for entry_res in archive.entries().map_err(|e| e.to_string())? {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let name = entry
+            .path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "файл".to_string());
+        count += 1;
+        tracker.set_label(format!("Распаковка {tag} (файлов: {count}): {name}"));
+        entry.unpack_in(extract_dir).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+// ---------- Проверка целостности архивов в памяти (без записи на диск) ----------
+
+fn verify_zip_parallel(
+    volumes: &[PathBuf],
+    password: Option<&str>,
+    pool: &rayon::ThreadPool,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(usize, u64), String> {
+    let mut file_indices: Vec<(usize, bool)> = Vec::new();
+    let mut encrypted_files: Vec<(usize, u64)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    let total_entries: usize;
+
+    {
+        let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+        let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+        total_entries = archive.len();
+        for i in 0..archive.len() {
+            let entry = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+            if !entry.is_dir() {
+                let is_enc = entry.encrypted();
+                let sz = entry.size();
+                if is_enc {
+                    encrypted_files.push((i, sz));
+                }
+                total_bytes += sz;
+                file_indices.push((i, is_enc));
+            }
+        }
+        precheck_zip_password(&mut archive, &encrypted_files, password)?;
+    }
+
+    let tracker = ProgressTracker::new(total_bytes, cancel, tx, ctx);
+    let total_files = file_indices.len().max(1);
+    let done_files = Arc::new(AtomicUsize::new(0));
+
+    pool.install(|| {
+        file_indices.par_iter().try_for_each_init(
+            || -> Result<zip::ZipArchive<MultiVolumeReader>, String> {
+                let r = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+                zip::ZipArchive::new(r).map_err(|e| e.to_string())
+            },
+            |archive_res, &(idx, is_encrypted)| -> Result<(), String> {
+                if tracker.is_cancelled() {
+                    return Err(CANCELLED_MARKER.to_string());
+                }
+                let archive = archive_res.as_mut().map_err(|e| e.clone())?;
+                let mut entry = if is_encrypted {
+                    let pw = password.ok_or_else(|| PASSWORD_REQUIRED_MARKER.to_string())?;
+                    archive
+                        .by_index_decrypt(idx, pw.as_bytes())
+                        .map_err(|e| map_zip_open_err(e, true))?
+                } else {
+                    archive
+                        .by_index(idx)
+                        .map_err(|e| map_zip_open_err(e, false))?
+                };
+                let completed = done_files.fetch_add(1, Ordering::Relaxed) + 1;
+                tracker.set_label(format!(
+                    "Проверка ZIP ({completed}/{total_files}): {}",
+                    entry.name()
+                ));
+
+                let buf_sz = adaptive_buffer_size(entry.size());
+                let mut sink = io::sink();
+                if let Err(err) = copy_with_progress(&mut entry, &mut sink, buf_sz, &tracker) {
+                    if err.contains(CANCELLED_MARKER) {
+                        return Err(err);
+                    }
+                    if is_encrypted {
+                        return Err(BAD_PASSWORD_MARKER.to_string());
+                    }
+                    return Err(err);
+                }
+                Ok(())
+            },
+        )
+    })?;
+
+    let checked_bytes = tracker.bytes_done.load(Ordering::Relaxed);
+    Ok((total_entries, checked_bytes))
+}
+
+fn verify_7z(
+    volumes: &[PathBuf],
+    password: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(usize, u64), String> {
+    let has_password = password.is_some();
+    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
+
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let mut archive = match ArchiveReader::new(reader, pw) {
+        Ok(a) => a,
+        Err(e) => return Err(classify_7z_error(&e.to_string(), has_password, true)),
+    };
+
+    let tracker = ProgressTracker::new(0, cancel, tx, ctx);
+    let mut count = 0usize;
+    let mut read_err: Option<String> = None;
+
+    let res = archive.for_each_entries(|entry, entry_reader| {
+        if tracker.is_cancelled() {
+            return Ok(false);
+        }
+        count += 1;
+        tracker.set_label(format!(
+            "Проверка 7Z (объектов: {count}): {}",
+            entry.name()
+        ));
+        let mut pr = ProgressReader::new(entry_reader, Arc::clone(&tracker));
+        if let Err(e) = io::copy(&mut pr, &mut io::sink()) {
+            read_err = Some(e.to_string());
+            return Ok(false);
+        }
+        Ok(true)
+    });
+
+    if tracker.is_cancelled() {
+        return Err(CANCELLED_MARKER.to_string());
+    }
+    if let Some(err) = read_err {
+        return Err(classify_7z_error(&err, has_password, false));
+    }
+    res.map_err(|e| classify_7z_error(&e.to_string(), has_password, false))?;
+
+    let checked_bytes = tracker.bytes_done.load(Ordering::Relaxed);
+    Ok((count, checked_bytes))
+}
+
+fn verify_tar_stream(
+    volumes: &[PathBuf],
+    format: ArchiveFormat,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(usize, u64), String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let total_size = reader.total_len();
+    let tracker = ProgressTracker::new(total_size, cancel, tx, ctx);
+
+    let buf_sz = adaptive_buffer_size(total_size);
+    let progress_reader =
+        BufReader::with_capacity(buf_sz, ProgressReader::new(reader, Arc::clone(&tracker)));
+
+    let count = match format {
+        ArchiveFormat::TarZst => {
+            let decoder = zstd::stream::read::Decoder::new(progress_reader)
+                .map_err(|e| e.to_string())?;
+            verify_tar_entries(decoder, "TAR.ZST", &tracker)?
+        }
+        ArchiveFormat::TarXz => {
+            let decoder = lzma_rust2::XzReader::new(progress_reader, true);
+            verify_tar_entries(decoder, "TAR.XZ", &tracker)?
+        }
+        ArchiveFormat::TarBr => {
+            let decoder = brotli::Decompressor::new(progress_reader, 64 * 1024);
+            verify_tar_entries(decoder, "TAR.BR", &tracker)?
+        }
+        ArchiveFormat::TarGz => {
+            let decoder = MultiGzDecoder::new(progress_reader);
+            verify_tar_entries(decoder, "TAR.GZ", &tracker)?
+        }
+        ArchiveFormat::TarLz4 => {
+            let decoder = lz4_flex::frame::FrameDecoder::new(progress_reader);
+            verify_tar_entries(decoder, "TAR.LZ4", &tracker)?
+        }
+        ArchiveFormat::Tar => verify_tar_entries(progress_reader, "TAR", &tracker)?,
+        ArchiveFormat::TarBz2 => {
+            let decoder = bzip2::read::MultiBzDecoder::new(progress_reader);
+            verify_tar_entries(decoder, "TAR.BZ2", &tracker)?
+        }
+        _ => return Err("Неподдерживаемый потоковый формат.".to_string()),
+    };
+
+    let checked_bytes = tracker.bytes_done.load(Ordering::Relaxed);
+    Ok((count, checked_bytes))
+}
+
+fn verify_tar_entries<R: Read>(
+    decoder: R,
+    tag: &str,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<usize, String> {
+    let mut archive = tar::Archive::new(decoder);
+    let mut count = 0usize;
+    let mut buf = vec![0u8; 256 * 1024];
+
+    for entry_res in archive.entries().map_err(|e| e.to_string())? {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let mut entry = entry_res.map_err(|e| e.to_string())?;
+        let name = entry
+            .path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| "файл".to_string());
+        count += 1;
+        tracker.set_label(format!("Проверка {tag} (объектов: {count}): {name}"));
+        loop {
+            if tracker.is_cancelled() {
+                return Err(CANCELLED_MARKER.to_string());
+            }
+            let n = entry.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
+    // Дочитываем хвост сжатого потока до EOF, чтобы гарантированно проверить финальные контрольные суммы
+    let mut inner = archive.into_inner();
+    loop {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let n = inner.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+    }
+
+    Ok(count)
+}
+
+// ---------- Вспомогательные функции ----------
+
+pub(crate) fn strip_archive_ext(path: &Path) -> String {
+    let clean_path = parse_volume_path(path)
+        .map(|v| v.base_path)
+        .unwrap_or_else(|| path.to_path_buf());
+    let name = clean_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "extracted".to_string());
+    let lower = name.to_lowercase();
+    for ext in [
+        ".tar.zst", ".tzst", ".tar.xz", ".txz", ".tar.br", ".tbr", ".tar.gz", ".tgz", ".tar.lz4",
+        ".tlz4", ".tar.bz2", ".tbz2", ".tbz", ".tar", ".zip", ".7z",
+    ] {
+        if lower.ends_with(ext) {
+            let trimmed = &name[..name.len() - ext.len()];
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    format!("{name}_extracted")
+}
+
+fn split_name_and_ext(file_name: &str) -> (&str, &str) {
+    let lower = file_name.to_lowercase();
+    for ext in [
+        ".tar.zst", ".tzst", ".tar.xz", ".txz", ".tar.br", ".tbr", ".tar.gz", ".tgz", ".tar.lz4",
+        ".tlz4", ".tar.bz2", ".tbz2", ".tbz", ".tar", ".zip", ".7z",
+    ] {
+        if lower.ends_with(ext) {
+            let split_at = file_name.len() - ext.len();
+            return (&file_name[..split_at], &file_name[split_at..]);
+        }
+    }
+    match file_name.rfind('.') {
+        Some(pos) if pos > 0 => (&file_name[..pos], &file_name[pos..]),
+        _ => (file_name, ""),
+    }
+}
+
+fn path_or_first_part_exists(path: &Path, will_split: bool) -> bool {
+    path.exists() || (will_split && volume_part_path(path, 1, 3).exists())
+}
+
+pub(crate) fn resolve_unique_path(path: &Path, is_dir: bool, will_split: bool) -> PathBuf {
+    if !path_or_first_part_exists(path, will_split) {
+        return path.to_path_buf();
+    }
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "archive".to_string());
+
+    let (stem, ext) = if is_dir {
+        (file_name.as_str(), "")
+    } else {
+        split_name_and_ext(&file_name)
+    };
+
+    for i in 1..10_000 {
+        let candidate = parent.join(format!("{stem} ({i}){ext}"));
+        if !path_or_first_part_exists(&candidate, will_split) {
+            return candidate;
+        }
+    }
+    path.to_path_buf()
+}
+
+pub(crate) fn sanitize_name(name: &str) -> String {
+    name.trim()
+        .chars()
+        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect()
+}
+
+pub(crate) fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+    let mut size = bytes as f64;
+    let mut unit_idx = 0;
+    while size >= 1024.0 && unit_idx < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit_idx += 1;
+    }
+    if unit_idx == 0 {
+        format!("{bytes} Б")
+    } else {
+        format!("{size:.2} {}", UNITS[unit_idx])
+    }
+}
+
+pub(crate) fn format_eta(secs: f64) -> String {
+    if secs < 1.0 {
+        "< 1 с".to_string()
+    } else if secs < 60.0 {
+        format!("~{:.0} с", secs)
+    } else if secs < 3600.0 {
+        let total = secs.round() as u64;
+        let m = total / 60;
+        let s = total % 60;
+        format!("~{m} м {s:02} с")
+    } else {
+        let total = secs.round() as u64;
+        let h = total / 3600;
+        let m = (total % 3600) / 60;
+        format!("~{h} ч {m:02} м")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    struct TempTestDir {
+        path: PathBuf,
+    }
+
+    impl TempTestDir {
+        fn new(tag: &str) -> Self {
+            let unique = format!(
+                "rustarch_test_{tag}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            );
+            let path = std::env::temp_dir().join(unique);
+            fs::create_dir_all(&path).expect("create temp test dir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TempTestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn prepare_sample_source(root: &Path) -> PathBuf {
+        let src_dir = root.join("sample_data");
+        let sub_dir = src_dir.join("nested");
+        fs::create_dir_all(&sub_dir).expect("create nested dir");
+        fs::write(
+            src_dir.join("hello.txt"),
+            b"RustArch v0.8.0 roundtrip payload text!",
+        )
+        .expect("write text");
+        fs::write(sub_dir.join("clip.png"), b"\x89PNG\r\n\x1a\nFAKEPNGDATA123456")
+            .expect("write media");
+        src_dir
+    }
+
+    #[test]
+    fn zip_aes256_password_roundtrip() {
+        let tmp = TempTestDir::new("zip_aes");
+        let src_dir = prepare_sample_source(&tmp.path);
+        let archive_path = tmp.path.join("protected.zip");
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = egui::Context::default();
+
+        let (_, final_path, verify_report) = run_compress(
+            &[src_dir],
+            &archive_path,
+            ArchiveFormat::Zip,
+            CompressionLevel::Balanced,
+            None,
+            Some("ZipPass#2026"),
+            true,
+            true,
+            2,
+            Arc::clone(&cancel),
+            tx.clone(),
+            ctx.clone(),
+        )
+        .expect("compress zip with AES-256");
+
+        assert!(verify_report.is_some());
+        assert!(detect_archive_encrypted(
+            std::slice::from_ref(&final_path),
+            ArchiveFormat::Zip
+        ));
+
+        let bad_dir = tmp.path.join("out_bad");
+        let bad_err = run_extract(
+            std::slice::from_ref(&final_path),
+            &bad_dir,
+            ArchiveFormat::Zip,
+            Some("WrongPass"),
+            false,
+            2,
+            Arc::clone(&cancel),
+            tx.clone(),
+            ctx.clone(),
+        )
+        .expect_err("wrong password must fail");
+        assert!(bad_err.contains(BAD_PASSWORD_MARKER));
+        assert!(!bad_dir.exists());
+
+        let ok_dir = tmp.path.join("out_ok");
+        run_extract(
+            &[final_path],
+            &ok_dir,
+            ArchiveFormat::Zip,
+            Some("ZipPass#2026"),
+            false,
+            2,
+            cancel,
+            tx,
+            ctx,
+        )
+        .expect("extract zip with right password");
+
+        assert_eq!(
+            fs::read(ok_dir.join("sample_data/hello.txt")).expect("read extracted txt"),
+            b"RustArch v0.8.0 roundtrip payload text!"
+        );
+        assert_eq!(
+            fs::read(ok_dir.join("sample_data/nested/clip.png")).expect("read extracted png"),
+            b"\x89PNG\r\n\x1a\nFAKEPNGDATA123456"
+        );
+    }
+
+    #[test]
+    fn sevenz_aes256_password_roundtrip() {
+        let tmp = TempTestDir::new("7z_aes");
+        let src_dir = prepare_sample_source(&tmp.path);
+        let archive_path = tmp.path.join("protected.7z");
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = egui::Context::default();
+
+        let (_, final_path, verify_report) = run_compress(
+            &[src_dir],
+            &archive_path,
+            ArchiveFormat::SevenZ,
+            CompressionLevel::Fast,
+            None,
+            Some("7zPass#2026"),
+            true,
+            true,
+            2,
+            Arc::clone(&cancel),
+            tx.clone(),
+            ctx.clone(),
+        )
+        .expect("compress 7z with AES-256");
+
+        assert!(verify_report.is_some());
+        assert!(detect_archive_encrypted(
+            std::slice::from_ref(&final_path),
+            ArchiveFormat::SevenZ
+        ));
+
+        let bad_dir = tmp.path.join("out_bad");
+        let bad_err = run_extract(
+            std::slice::from_ref(&final_path),
+            &bad_dir,
+            ArchiveFormat::SevenZ,
+            Some("WrongPass"),
+            false,
+            2,
+            Arc::clone(&cancel),
+            tx.clone(),
+            ctx.clone(),
+        )
+        .expect_err("wrong 7z password must fail");
+        assert!(bad_err.contains(BAD_PASSWORD_MARKER));
+        assert!(!bad_dir.exists());
+
+        let ok_dir = tmp.path.join("out_ok");
+        run_extract(
+            &[final_path],
+            &ok_dir,
+            ArchiveFormat::SevenZ,
+            Some("7zPass#2026"),
+            false,
+            2,
+            cancel,
+            tx,
+            ctx,
+        )
+        .expect("extract 7z with right password");
+
+        assert_eq!(
+            fs::read(ok_dir.join("sample_data/hello.txt")).expect("read extracted txt"),
+            b"RustArch v0.8.0 roundtrip payload text!"
+        );
+        assert_eq!(
+            fs::read(ok_dir.join("sample_data/nested/clip.png")).expect("read extracted png"),
+            b"\x89PNG\r\n\x1a\nFAKEPNGDATA123456"
+        );
+    }
+
+    #[test]
+    fn tar_uncompressed_roundtrip_and_extensions() {
+        assert_eq!(ArchiveFormat::from_name("backup.tar"), Some(ArchiveFormat::Tar));
+        assert_eq!(
+            ArchiveFormat::from_name("backup.tar.zst"),
+            Some(ArchiveFormat::TarZst)
+        );
+        assert_eq!(
+            ArchiveFormat::from_name("backup.tar.bz2"),
+            Some(ArchiveFormat::TarBz2)
+        );
+        assert_eq!(strip_archive_ext(Path::new("backup.tar")), "backup");
+        assert_eq!(strip_archive_ext(Path::new("backup.tar.gz")), "backup");
+        assert_eq!(split_name_and_ext("backup.tar"), ("backup", ".tar"));
+        assert_eq!(split_name_and_ext("backup.tar.xz"), ("backup", ".tar.xz"));
+
+        let tmp = TempTestDir::new("tar_raw");
+        let src_dir = prepare_sample_source(&tmp.path);
+        let archive_path = tmp.path.join("raw_bundle.tar");
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = egui::Context::default();
+
+        let (_, final_path, verify_report) = run_compress(
+            &[src_dir],
+            &archive_path,
+            ArchiveFormat::Tar,
+            CompressionLevel::Fast,
+            None,
+            None,
+            true,
+            true,
+            2,
+            Arc::clone(&cancel),
+            tx.clone(),
+            ctx.clone(),
+        )
+        .expect("compress uncompressed tar");
+
+        assert!(verify_report.is_some());
+
+        let ok_dir = tmp.path.join("out_tar");
+        run_extract(
+            &[final_path],
+            &ok_dir,
+            ArchiveFormat::Tar,
+            None,
+            false,
+            2,
+            cancel,
+            tx,
+            ctx,
+        )
+        .expect("extract uncompressed tar");
+
+        assert_eq!(
+            fs::read(ok_dir.join("sample_data/hello.txt")).expect("read tar txt"),
+            b"RustArch v0.8.0 roundtrip payload text!"
+        );
+        assert_eq!(
+            fs::read(ok_dir.join("sample_data/nested/clip.png")).expect("read tar png"),
+            b"\x89PNG\r\n\x1a\nFAKEPNGDATA123456"
+        );
+    }
+}

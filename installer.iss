@@ -1,5 +1,5 @@
 #define MyAppName "RustArch"
-#define MyAppVersion "0.7.0"
+#define MyAppVersion "0.8.0"
 #define MyAppPublisher "RustArch"
 #define MyAppExeName "RustArch.exe"
 
