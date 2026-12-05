@@ -56,7 +56,7 @@ if not defined ISCC (
 if not defined ISCC (
     echo [ПРЕДУПРЕЖДЕНИЕ] ISCC.exe не найден. Portable готов, а installer.iss скомпилируй вручную через Ctrl+F9.
 ) else (
-    "!ISCC!" /Q "installer.iss"
+    "!ISCC!" /Q /DMyAppVersion=!VER! "installer.iss"
     if errorlevel 1 (
         echo [ОШИБКА] Inno Setup не смог собрать installer.iss.
         pause
