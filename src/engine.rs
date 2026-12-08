@@ -15,6 +15,7 @@ use rayon::prelude::*;
 use sevenz_rust2::encoder_options::Lzma2Options;
 use sevenz_rust2::{ArchiveEntry, ArchiveReader, ArchiveWriter, Password};
 use walkdir::WalkDir;
+use unrar::error::{Code as UnrarCode, UnrarError};
 use zip::write::SimpleFileOptions;
 use zip::CompressionMethod;
 
@@ -41,10 +42,17 @@ struct FileEntry {
 
 // ---------- Многотомные архивы (.001, .002, .003...) и определение шифрования ----------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VolumeScheme {
+    NumericSplit,
+    RarPart,
+}
+
 pub(crate) struct ParsedVolume {
     pub(crate) base_path: PathBuf,
     digits_len: usize,
     format: ArchiveFormat,
+    scheme: VolumeScheme,
 }
 
 pub(crate) struct InspectedArchive {
@@ -54,29 +62,73 @@ pub(crate) struct InspectedArchive {
     pub(crate) encrypted: bool,
 }
 
-pub(crate) fn parse_volume_path(path: &Path) -> Option<ParsedVolume> {
-    let file_name = path.file_name()?.to_string_lossy();
-    let dot_pos = file_name.rfind('.')?;
-    let suffix = &file_name[dot_pos + 1..];
-    if suffix.len() < 3 || !suffix.chars().all(|c| c.is_ascii_digit()) {
+fn parse_rar_part_name(file_name: &str) -> Option<(&str, &str, usize)> {
+    let lower = file_name.to_ascii_lowercase();
+    if !lower.ends_with(".rar") {
         return None;
     }
-    let part_num: usize = suffix.parse().ok()?;
+    let stem_len = file_name.len() - 4;
+    let stem = &file_name[..stem_len];
+    let stem_lower = &lower[..stem_len];
+    let part_pos = stem_lower.rfind(".part")?;
+    let stem_prefix = &stem[..part_pos];
+    if stem_prefix.is_empty() {
+        return None;
+    }
+    let digits = &stem[part_pos + 5..];
+    if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let part_num: usize = digits.parse().ok()?;
     if part_num == 0 {
         return None;
     }
-    let base_name = &file_name[..dot_pos];
-    let format = ArchiveFormat::from_name(base_name)?;
-    let base_path = path
-        .parent()
-        .map(|p| p.join(base_name))
-        .unwrap_or_else(|| PathBuf::from(base_name));
+    Some((stem_prefix, digits, part_num))
+}
 
-    Some(ParsedVolume {
-        base_path,
-        digits_len: suffix.len(),
-        format,
-    })
+pub(crate) fn parse_volume_path(path: &Path) -> Option<ParsedVolume> {
+    let file_name = path.file_name()?.to_string_lossy();
+    if let Some(dot_pos) = file_name.rfind('.') {
+        let suffix = &file_name[dot_pos + 1..];
+        if suffix.len() >= 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
+            let part_num: usize = suffix.parse().ok()?;
+            if part_num > 0 {
+                let base_name = &file_name[..dot_pos];
+                if let Some(format) = ArchiveFormat::from_name(base_name) {
+                    let base_path = path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(|p| p.join(base_name))
+                        .unwrap_or_else(|| PathBuf::from(base_name));
+
+                    return Some(ParsedVolume {
+                        base_path,
+                        digits_len: suffix.len(),
+                        format,
+                        scheme: VolumeScheme::NumericSplit,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some((stem_prefix, digits, _)) = parse_rar_part_name(&file_name) {
+        let base_name = format!("{stem_prefix}.rar");
+        let base_path = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(&base_name))
+            .unwrap_or_else(|| PathBuf::from(&base_name));
+
+        return Some(ParsedVolume {
+            base_path,
+            digits_len: digits.len(),
+            format: ArchiveFormat::Rar,
+            scheme: VolumeScheme::RarPart,
+        });
+    }
+
+    None
 }
 
 pub(crate) fn all_belong_to_same_split_archive(paths: &[PathBuf]) -> bool {
@@ -165,10 +217,51 @@ fn detect_7z_encrypted(volumes: &[PathBuf]) -> bool {
     false
 }
 
+fn detect_rar_encrypted(volumes: &[PathBuf]) -> bool {
+    let Some(first) = volumes.first() else {
+        return false;
+    };
+    if is_raw_rar_split_volumes(volumes) {
+        return false;
+    }
+    let archive = match unrar::Archive::new(first).open_for_listing() {
+        Ok(a) => a,
+        Err(e) => {
+            return matches!(
+                e.code,
+                UnrarCode::MissingPassword | UnrarCode::BadPassword
+            );
+        }
+    };
+    if archive.has_encrypted_headers() {
+        return true;
+    }
+    for item in archive.take(64) {
+        match item {
+            Ok(entry) => {
+                if entry.is_encrypted() {
+                    return true;
+                }
+            }
+            Err(e) => {
+                if matches!(
+                    e.code,
+                    UnrarCode::MissingPassword | UnrarCode::BadPassword
+                ) {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn detect_archive_encrypted(volumes: &[PathBuf], format: ArchiveFormat) -> bool {
     match format {
         ArchiveFormat::Zip => detect_zip_encrypted(volumes),
         ArchiveFormat::SevenZ => detect_7z_encrypted(volumes),
+        ArchiveFormat::Rar => detect_rar_encrypted(volumes),
         _ => false,
     }
 }
@@ -182,6 +275,7 @@ pub(crate) fn inspect_archive_candidate(path: &Path) -> Result<Option<InspectedA
         let parent = parsed
             .base_path
             .parent()
+            .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let base_name = parsed
             .base_path
@@ -189,58 +283,117 @@ pub(crate) fn inspect_archive_candidate(path: &Path) -> Result<Option<InspectedA
             .ok_or_else(|| "Некорректное имя многотомного архива.".to_string())?
             .to_string_lossy()
             .to_string();
-        let prefix = format!("{base_name}.");
 
-        let mut candidates: Vec<(usize, String, PathBuf)> = Vec::new();
-        if let Ok(read_dir) = fs::read_dir(parent) {
-            for entry in read_dir.flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.len() > prefix.len()
-                    && name.is_char_boundary(prefix.len())
-                    && name[..prefix.len()].eq_ignore_ascii_case(&prefix)
-                {
-                    let suffix = &name[prefix.len()..];
-                    if suffix.len() >= 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
-                        if let Ok(num) = suffix.parse::<usize>() {
-                            if num >= 1 {
-                                candidates.push((num, suffix.to_string(), entry.path()));
+        let (ordered, base_width, stem_prefix) = match parsed.scheme {
+            VolumeScheme::NumericSplit => {
+                let prefix = format!("{base_name}.");
+                let mut candidates: Vec<(usize, String, PathBuf)> = Vec::new();
+                if let Ok(read_dir) = fs::read_dir(parent) {
+                    for entry in read_dir.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.len() > prefix.len()
+                            && name.is_char_boundary(prefix.len())
+                            && name[..prefix.len()].eq_ignore_ascii_case(&prefix)
+                        {
+                            let suffix = &name[prefix.len()..];
+                            if suffix.len() >= 3 && suffix.chars().all(|c| c.is_ascii_digit()) {
+                                if let Ok(num) = suffix.parse::<usize>() {
+                                    if num >= 1 {
+                                        candidates.push((num, suffix.to_string(), entry.path()));
+                                    }
+                                }
                             }
                         }
                     }
                 }
+
+                let base_width = candidates
+                    .iter()
+                    .filter(|(num, _, _)| *num == 1)
+                    .map(|(_, suffix, _)| suffix.len())
+                    .min()
+                    .unwrap_or_else(|| parsed.digits_len.min(3));
+
+                let mut found: BTreeMap<usize, PathBuf> = BTreeMap::new();
+                for (num, suffix, entry_path) in candidates {
+                    if suffix == format!("{num:0width$}", width = base_width) {
+                        found.insert(num, entry_path);
+                    }
+                }
+
+                let max_num = *found.keys().next_back().unwrap_or(&0);
+                if max_num == 0 || !found.contains_key(&1) {
+                    let missing_name = format!("{base_name}.{:0width$}", 1, width = base_width);
+                    return Err(format!("Не найдена первая часть архива: {missing_name}"));
+                }
+
+                let mut ordered = Vec::with_capacity(max_num);
+                for num in 1..=max_num {
+                    if let Some(p) = found.get(&num) {
+                        ordered.push(p.clone());
+                    } else {
+                        let missing_name =
+                            format!("{base_name}.{:0width$}", num, width = base_width);
+                        return Err(format!("Не хватает части архива: {missing_name}"));
+                    }
+                }
+                (ordered, base_width, None)
             }
-        }
+            VolumeScheme::RarPart => {
+                let stem_prefix = base_name
+                    .strip_suffix(".rar")
+                    .or_else(|| base_name.strip_suffix(".RAR"))
+                    .unwrap_or(&base_name[..base_name.len().saturating_sub(4)])
+                    .to_string();
+                let stem_lower = stem_prefix.to_lowercase();
+                let mut candidates: Vec<(usize, String, PathBuf)> = Vec::new();
+                if let Ok(read_dir) = fs::read_dir(parent) {
+                    for entry in read_dir.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if let Some((entry_stem, digits, num)) = parse_rar_part_name(&name) {
+                            if entry_stem.to_lowercase() == stem_lower {
+                                candidates.push((num, digits.to_string(), entry.path()));
+                            }
+                        }
+                    }
+                }
 
-        let base_width = candidates
-            .iter()
-            .filter(|(num, _, _)| *num == 1)
-            .map(|(_, suffix, _)| suffix.len())
-            .min()
-            .unwrap_or_else(|| parsed.digits_len.min(3));
+                let base_width = candidates
+                    .iter()
+                    .filter(|(num, _, _)| *num == 1)
+                    .map(|(_, suffix, _)| suffix.len())
+                    .min()
+                    .unwrap_or(parsed.digits_len);
 
-        let mut found: BTreeMap<usize, PathBuf> = BTreeMap::new();
-        for (num, suffix, entry_path) in candidates {
-            if suffix == format!("{num:0width$}", width = base_width) {
-                found.insert(num, entry_path);
+                let mut found: BTreeMap<usize, PathBuf> = BTreeMap::new();
+                for (num, suffix, entry_path) in candidates {
+                    if suffix == format!("{num:0width$}", width = base_width) {
+                        found.insert(num, entry_path);
+                    }
+                }
+
+                let max_num = *found.keys().next_back().unwrap_or(&0);
+                if max_num == 0 || !found.contains_key(&1) {
+                    let missing_name =
+                        format!("{stem_prefix}.part{:0width$}.rar", 1, width = base_width);
+                    return Err(format!("Не найдена первая часть архива: {missing_name}"));
+                }
+
+                let mut ordered = Vec::with_capacity(max_num);
+                for num in 1..=max_num {
+                    if let Some(p) = found.get(&num) {
+                        ordered.push(p.clone());
+                    } else {
+                        let missing_name =
+                            format!("{stem_prefix}.part{:0width$}.rar", num, width = base_width);
+                        return Err(format!("Не хватает части архива: {missing_name}"));
+                    }
+                }
+                (ordered, base_width, Some(stem_prefix))
             }
-        }
+        };
 
-        let max_num = *found.keys().next_back().unwrap_or(&0);
-        if max_num == 0 || !found.contains_key(&1) {
-            let missing_name = format!("{base_name}.{:0width$}", 1, width = base_width);
-            return Err(format!("Не найдена первая часть архива: {missing_name}"));
-        }
-
-        let mut ordered = Vec::with_capacity(max_num);
-        for num in 1..=max_num {
-            if let Some(p) = found.get(&num) {
-                ordered.push(p.clone());
-            } else {
-                let missing_name = format!("{base_name}.{:0width$}", num, width = base_width);
-                return Err(format!("Не хватает части архива: {missing_name}"));
-            }
-        }
-
+        let _ = (base_width, stem_prefix);
         let encrypted = detect_archive_encrypted(&ordered, parsed.format);
         return Ok(Some(InspectedArchive {
             base_path: parsed.base_path,
@@ -888,6 +1041,12 @@ pub(crate) fn run_compress(
         ArchiveFormat::TarBz2 => {
             return Err("Формат .tar.bz2 поддерживается только для распаковки.".to_string());
         }
+        ArchiveFormat::Rar => {
+            return Err(
+                "Формат .rar поддерживается только для распаковки и проверки целостности."
+                    .to_string(),
+            );
+        }
     }
 
     let out_size = fs::metadata(&work_path).map(|m| m.len()).unwrap_or(0);
@@ -1079,6 +1238,7 @@ pub(crate) fn run_extract(
         | ArchiveFormat::TarBz2 => {
             extract_tar_stream(volumes, extract_dir, format, cancel, tx, ctx)
         }
+        ArchiveFormat::Rar => extract_rar(volumes, extract_dir, password, cancel, tx, ctx),
     };
 
     match res {
@@ -1108,10 +1268,14 @@ pub(crate) fn run_extract(
         Err(err)
             if err.contains(CANCELLED_MARKER)
                 || err.contains(PASSWORD_REQUIRED_MARKER)
-                || err.contains(BAD_PASSWORD_MARKER) =>
+                || err.contains(BAD_PASSWORD_MARKER)
+                || err.contains("Сырые части .rar.001") =>
         {
             Err(err)
         }
+        Err(err) if format == ArchiveFormat::Rar && volumes.len() > 1 => Err(format!(
+            "{err} (Проверь, что все тома .part1.rar, .part2.rar... скачаны в одну папку)"
+        )),
         Err(err) if volumes.len() > 1 => Err(format!(
             "{err} (Проверь, что все части архива .001, .002... скачаны в одну папку)"
         )),
@@ -1140,6 +1304,7 @@ pub(crate) fn run_verify(
         | ArchiveFormat::TarLz4
         | ArchiveFormat::Tar
         | ArchiveFormat::TarBz2 => verify_tar_stream(volumes, format, cancel, tx, ctx),
+        ArchiveFormat::Rar => verify_rar(volumes, password, cancel, tx, ctx),
     };
 
     match res {
@@ -1147,10 +1312,14 @@ pub(crate) fn run_verify(
         Err(err)
             if err.contains(CANCELLED_MARKER)
                 || err.contains(PASSWORD_REQUIRED_MARKER)
-                || err.contains(BAD_PASSWORD_MARKER) =>
+                || err.contains(BAD_PASSWORD_MARKER)
+                || err.contains("Сырые части .rar.001") =>
         {
             Err(err)
         }
+        Err(err) if format == ArchiveFormat::Rar && volumes.len() > 1 => Err(format!(
+            "Нарушена целостность: {err} (Проверь, что все тома .part1.rar, .part2.rar... скачаны полностью)"
+        )),
         Err(err) if volumes.len() > 1 => Err(format!(
             "Нарушена целостность: {err} (Проверь, что все части .001, .002... скачаны полностью)"
         )),
@@ -1905,6 +2074,184 @@ fn extract_7z(
     }
 }
 
+const RAW_RAR_SPLIT_ERROR: &str =
+    "Сырые части .rar.001 не поддерживаются движком UnRAR — для многотомных RAR используются тома .part1.rar, .part2.rar.";
+
+fn is_raw_rar_split_volumes(volumes: &[PathBuf]) -> bool {
+    volumes.is_empty()
+        || (volumes.len() > 1
+            && volumes
+                .iter()
+                .any(|p| !p.to_string_lossy().to_ascii_lowercase().ends_with(".rar")))
+        || !volumes[0]
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".rar")
+}
+
+fn classify_unrar_error(err: &UnrarError, has_password: bool) -> String {
+    match err.code {
+        UnrarCode::MissingPassword => {
+            if has_password {
+                BAD_PASSWORD_MARKER.to_string()
+            } else {
+                PASSWORD_REQUIRED_MARKER.to_string()
+            }
+        }
+        UnrarCode::BadPassword => BAD_PASSWORD_MARKER.to_string(),
+        UnrarCode::BadData if has_password => BAD_PASSWORD_MARKER.to_string(),
+        _ => err.to_string(),
+    }
+}
+
+fn open_rar_for_listing(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<unrar::OpenArchive<unrar::List, unrar::CursorBeforeHeader>, String> {
+    let has_password = password.is_some();
+    if let Some(pw) = password {
+        if pw.as_bytes().contains(&0) {
+            return Err(BAD_PASSWORD_MARKER.to_string());
+        }
+        unrar::Archive::with_password(path, pw.as_bytes()).open_for_listing()
+    } else {
+        unrar::Archive::new(path).open_for_listing()
+    }
+    .map_err(|e| classify_unrar_error(&e, has_password))
+}
+
+fn open_rar_for_processing(
+    path: &Path,
+    password: Option<&str>,
+) -> Result<unrar::OpenArchive<unrar::Process, unrar::CursorBeforeHeader>, String> {
+    let has_password = password.is_some();
+    if let Some(pw) = password {
+        if pw.as_bytes().contains(&0) {
+            return Err(BAD_PASSWORD_MARKER.to_string());
+        }
+        unrar::Archive::with_password(path, pw.as_bytes()).open_for_processing()
+    } else {
+        unrar::Archive::new(path).open_for_processing()
+    }
+    .map_err(|e| classify_unrar_error(&e, has_password))
+}
+
+fn preflight_rar_unpacked_size(
+    first_volume: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    let has_password = password.is_some();
+    let archive = open_rar_for_listing(first_volume, password)?;
+    let mut total = 0u64;
+    for item in archive {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        match item {
+            Ok(entry) => {
+                if !has_password && entry.is_encrypted() {
+                    return Err(PASSWORD_REQUIRED_MARKER.to_string());
+                }
+                if !entry.is_directory() {
+                    total = total.saturating_add(entry.unpacked_size);
+                }
+            }
+            Err(e) => return Err(classify_unrar_error(&e, has_password)),
+        }
+    }
+    Ok(total)
+}
+
+fn extract_rar(
+    volumes: &[PathBuf],
+    extract_dir: &Path,
+    password: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(), String> {
+    if is_raw_rar_split_volumes(volumes) {
+        return Err(RAW_RAR_SPLIT_ERROR.to_string());
+    }
+    let first = &volumes[0];
+    let has_password = password.is_some();
+    let dir_existed_before = extract_dir.exists();
+
+    let total_unpacked = preflight_rar_unpacked_size(first, password, &cancel)?;
+
+    fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
+
+    let tracker = ProgressTracker::new(total_unpacked, cancel, tx, ctx);
+    let res = (|| -> Result<(), String> {
+        let mut archive = open_rar_for_processing(first, password)?;
+        let mut count = 0usize;
+
+        loop {
+            if tracker.is_cancelled() {
+                return Err(CANCELLED_MARKER.to_string());
+            }
+            let Some(before_file) = archive
+                .read_header()
+                .map_err(|e| classify_unrar_error(&e, has_password))?
+            else {
+                break;
+            };
+            if tracker.is_cancelled() {
+                return Err(CANCELLED_MARKER.to_string());
+            }
+
+            let (rel_path, rel_display, is_dir, unpacked_size) = {
+                let entry = before_file.entry();
+                (
+                    entry.filename.clone(),
+                    entry.filename.to_string_lossy().into_owned(),
+                    entry.is_directory(),
+                    entry.unpacked_size,
+                )
+            };
+
+            if !is_safe_relative_entry_path(&rel_display)
+                || (!is_dir && rel_path.as_os_str().is_empty())
+            {
+                archive = before_file
+                    .skip()
+                    .map_err(|e| classify_unrar_error(&e, has_password))?;
+                continue;
+            }
+
+            if is_dir {
+                let dir_path = extract_dir.join(&rel_path);
+                fs::create_dir_all(&dir_path).map_err(|e| e.to_string())?;
+                archive = before_file
+                    .skip()
+                    .map_err(|e| classify_unrar_error(&e, has_password))?;
+            } else {
+                count += 1;
+                tracker.set_label(format!("Распаковка RAR (файлов: {count}): {rel_display}"));
+                let dest = extract_dir.join(&rel_path);
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                }
+                archive = before_file
+                    .extract_to(&dest)
+                    .map_err(|e| classify_unrar_error(&e, has_password))?;
+                tracker.add_bytes(unpacked_size);
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        if !dir_existed_before {
+            let _ = fs::remove_dir_all(extract_dir);
+        }
+        return Err(err);
+    }
+
+    Ok(())
+}
+
 fn extract_tar_stream(
     volumes: &[PathBuf],
     extract_dir: &Path,
@@ -2122,6 +2469,57 @@ fn verify_7z(
     Ok((count, checked_bytes))
 }
 
+fn verify_rar(
+    volumes: &[PathBuf],
+    password: Option<&str>,
+    cancel: Arc<AtomicBool>,
+    tx: Sender<WorkerMessage>,
+    ctx: egui::Context,
+) -> Result<(usize, u64), String> {
+    if is_raw_rar_split_volumes(volumes) {
+        return Err(RAW_RAR_SPLIT_ERROR.to_string());
+    }
+    let first = &volumes[0];
+    let has_password = password.is_some();
+
+    let total_unpacked = preflight_rar_unpacked_size(first, password, &cancel)?;
+    let tracker = ProgressTracker::new(total_unpacked, cancel, tx, ctx);
+    let mut archive = open_rar_for_processing(first, password)?;
+    let mut count = 0usize;
+
+    loop {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let Some(before_file) = archive
+            .read_header()
+            .map_err(|e| classify_unrar_error(&e, has_password))?
+        else {
+            break;
+        };
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+
+        count += 1;
+        let (rel_display, unpacked_size) = {
+            let entry = before_file.entry();
+            (
+                entry.filename.to_string_lossy().into_owned(),
+                entry.unpacked_size,
+            )
+        };
+        tracker.set_label(format!("Проверка RAR (объектов: {count}): {rel_display}"));
+        archive = before_file
+            .test()
+            .map_err(|e| classify_unrar_error(&e, has_password))?;
+        tracker.add_bytes(unpacked_size);
+    }
+
+    let checked_bytes = tracker.bytes_done.load(Ordering::Relaxed);
+    Ok((count, checked_bytes))
+}
+
 fn verify_tar_stream(
     volumes: &[PathBuf],
     format: ArchiveFormat,
@@ -2230,7 +2628,7 @@ pub(crate) fn strip_archive_ext(path: &Path) -> String {
     let lower = name.to_lowercase();
     for ext in [
         ".tar.zst", ".tzst", ".tar.xz", ".txz", ".tar.br", ".tbr", ".tar.gz", ".tgz", ".tar.lz4",
-        ".tlz4", ".tar.bz2", ".tbz2", ".tbz", ".tar", ".zip", ".7z",
+        ".tlz4", ".tar.bz2", ".tbz2", ".tbz", ".tar", ".zip", ".7z", ".rar",
     ] {
         if lower.ends_with(ext) {
             let trimmed = &name[..name.len() - ext.len()];
@@ -2246,7 +2644,7 @@ fn split_name_and_ext(file_name: &str) -> (&str, &str) {
     let lower = file_name.to_lowercase();
     for ext in [
         ".tar.zst", ".tzst", ".tar.xz", ".txz", ".tar.br", ".tbr", ".tar.gz", ".tgz", ".tar.lz4",
-        ".tlz4", ".tar.bz2", ".tbz2", ".tbz", ".tar", ".zip", ".7z",
+        ".tlz4", ".tar.bz2", ".tbz2", ".tbz", ".tar", ".zip", ".7z", ".rar",
     ] {
         if lower.ends_with(ext) {
             let split_at = file_name.len() - ext.len();
@@ -2789,5 +3187,70 @@ mod tests {
             fs::read(&output_path).expect("read original archive after mid-cancel"),
             old_payload
         );
+    }
+
+    #[test]
+    fn rar_format_detection_and_strip_ext() {
+        assert_eq!(ArchiveFormat::from_name("test.rar"), Some(ArchiveFormat::Rar));
+        assert_eq!(ArchiveFormat::from_name("TEST.RAR"), Some(ArchiveFormat::Rar));
+        assert_eq!(
+            ArchiveFormat::from_name("game.part02.rar"),
+            Some(ArchiveFormat::Rar)
+        );
+        assert!(!ArchiveFormat::Rar.can_compress());
+        assert!(!ArchiveFormat::COMPRESSIBLE.contains(&ArchiveFormat::Rar));
+        assert_eq!(ArchiveFormat::Rar.extension(), ".rar");
+        assert_eq!(ArchiveFormat::Rar.short_label(), ".rar");
+
+        assert_eq!(strip_archive_ext(Path::new("test.rar")), "test");
+        assert_eq!(strip_archive_ext(Path::new("game.part1.rar")), "game");
+        assert_eq!(strip_archive_ext(Path::new("game.part02.rar")), "game");
+        assert_eq!(split_name_and_ext("test.rar"), ("test", ".rar"));
+    }
+
+    #[test]
+    fn inspect_rar_multipart_and_missing_first_part() {
+        let tmp = TempTestDir::new("rar_multipart");
+        let p1 = tmp.path.join("game.part1.rar");
+        let p2 = tmp.path.join("game.part2.rar");
+        let p3 = tmp.path.join("game.part3.rar");
+        fs::write(&p1, b"Rar!\x1a\x07\x01\x00PART1").expect("write part1");
+        fs::write(&p2, b"PART2").expect("write part2");
+        fs::write(&p3, b"PART3").expect("write part3");
+
+        let inspected = inspect_archive_candidate(&p2)
+            .expect("inspect from part2")
+            .expect("some rar archive");
+        assert_eq!(inspected.format, ArchiveFormat::Rar);
+        assert_eq!(inspected.volumes, vec![p1.clone(), p2.clone(), p3.clone()]);
+
+        fs::remove_file(&p1).expect("remove part1");
+        let err = inspect_archive_candidate(&p2)
+            .err()
+            .expect("missing part1 must fail");
+        assert!(err.contains("game.part1.rar"));
+    }
+
+    #[test]
+    fn extract_rar_corrupt_returns_error_and_removes_created_dir() {
+        let tmp = TempTestDir::new("rar_corrupt");
+        let bad_rar = tmp.path.join("broken.rar");
+        fs::write(&bad_rar, b"NOT_A_VALID_RAR_PAYLOAD_123456").expect("write broken rar");
+        let extract_dir = tmp.path.join("broken_out");
+        assert!(!extract_dir.exists());
+
+        let (tx, _rx) = mpsc::channel();
+        let err = extract_rar(
+            std::slice::from_ref(&bad_rar),
+            &extract_dir,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            tx,
+            egui::Context::default(),
+        )
+        .expect_err("corrupt rar must fail");
+
+        assert!(!err.is_empty());
+        assert!(!extract_dir.exists());
     }
 }

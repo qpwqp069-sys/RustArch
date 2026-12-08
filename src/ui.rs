@@ -1130,6 +1130,18 @@ impl ArchiverApp {
     fn render_settings_view(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, p: Palette) {
         let mut changed = false;
 
+        if let Some(cfg_path) = config_file_path() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!("Файл конфигурации: {}", cfg_path.display()))
+                        .size(11.5_f32)
+                        .color(p.text_muted),
+                )
+                .wrap(),
+            );
+            ui.add_space(4.0_f32);
+        }
+
         ui.label(
             RichText::new("Настройки приложения")
                 .size(17.0_f32)
@@ -1567,15 +1579,34 @@ impl ArchiverApp {
                             .color(if *is_err { p.error } else { p.success }),
                     );
                 }
-            });
 
-            if let Some(cfg_path) = config_file_path() {
-                ui.label(
-                    RichText::new(format!("Файл конфигурации: {}", cfg_path.display()))
-                        .size(11.5_f32)
-                        .color(p.text_muted),
-                );
-            }
+                if let Some(info) = self
+                    .available_update
+                    .as_ref()
+                    .filter(|i| !i.changelog.is_empty())
+                {
+                    ui.add_space(4.0_f32);
+                    ui.separator();
+                    ui.add_space(4.0_f32);
+                    let ver = info.tag.trim_start_matches(['v', 'V']);
+                    ui.label(
+                        RichText::new(format!("Что нового в v{ver}:"))
+                            .strong()
+                            .color(p.accent),
+                    );
+                    ui.add_space(2.0_f32);
+                    for line in &info.changelog {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(line)
+                                    .size(12.5_f32)
+                                    .color(p.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    }
+                }
+            });
         });
 
         if changed {

@@ -48,6 +48,7 @@ pub(crate) enum ArchiveFormat {
     TarLz4,
     Tar,
     TarBz2, // Только распаковка и проверка
+    Rar,    // Только распаковка и проверка
 }
 
 impl ArchiveFormat {
@@ -63,7 +64,7 @@ impl ArchiveFormat {
     ];
 
     pub(crate) fn can_compress(self) -> bool {
-        !matches!(self, Self::TarBz2)
+        !matches!(self, Self::TarBz2 | Self::Rar)
     }
 
     pub(crate) fn extension(self) -> &'static str {
@@ -77,6 +78,7 @@ impl ArchiveFormat {
             Self::TarLz4 => ".tar.lz4",
             Self::Tar => ".tar",
             Self::TarBz2 => ".tar.bz2",
+            Self::Rar => ".rar",
         }
     }
 
@@ -98,6 +100,7 @@ impl ArchiveFormat {
             Self::TarLz4 => "Рекордная скорость SSD — мгновенная упаковка огромных папок, когда время важнее веса.",
             Self::Tar => "Без сжатия (чистый контейнер TAR) — мгновенная склейка файлов без нагрузки на CPU. Удобно для быстрой нарезки через Split Archive (Discord и др.) и упаковки уже сжатых видео, фото или архивов.",
             Self::TarBz2 => "Устаревший формат Bzip2 — поддерживается для распаковки и проверки готовых архивов из сети.",
+            Self::Rar => "Формат RAR (RAR4 / RAR5) — только распаковка и проверка целостности (включая пароли и многотомники .part1.rar).",
         }
     }
 
@@ -122,6 +125,8 @@ impl ArchiveFormat {
             Some(Self::Zip)
         } else if lower.ends_with(".7z") {
             Some(Self::SevenZ)
+        } else if lower.ends_with(".rar") {
+            Some(Self::Rar)
         } else {
             None
         }

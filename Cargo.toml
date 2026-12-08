@@ -1,6 +1,6 @@
 [package]
 name = "rust_archiver"
-version = "0.8.1"
+version = "0.9.0"
 edition = "2021"
 license = "MIT"
 
@@ -23,6 +23,7 @@ serde_json = "1.0"
 directories = "5.0"
 ico = "0.6"
 rustfs-mimalloc = { version = "0.7.4", features = ["no_profile"] }
+unrar = "0.5.8"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
