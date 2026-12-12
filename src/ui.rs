@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -17,8 +18,9 @@ use crate::config::{
 };
 use crate::engine::{
     all_belong_to_same_split_archive, cleanup_compress_artifacts, compute_paths_total_size,
-    format_bytes, format_eta, inspect_archive_candidate, parse_volume_path, resolve_unique_path,
-    run_compress, run_extract, run_verify, sanitize_name, strip_archive_ext,
+    detect_single_root_folder, format_bytes, format_eta, inspect_archive_candidate,
+    list_archive_contents, parse_volume_path, resolve_unique_path, run_compress, run_extract,
+    run_verify, sanitize_name, strip_archive_ext, ArchiveEntryInfo, ExtractOptions,
 };
 use crate::updater::{download_installer_exe, fetch_latest_release, ReleaseInfo, UpdateEvent};
 use crate::win::{open_in_explorer, win_native, win_shell};
@@ -31,6 +33,13 @@ enum AppMode {
     Compress,
     Extract,
     Verify,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasswordTarget {
+    Extract,
+    Verify,
+    Preview,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -80,9 +89,17 @@ struct PendingArchive {
     encrypted: bool,
 }
 
+struct PreviewTarget {
+    base_path: PathBuf,
+    volumes: Vec<PathBuf>,
+    format: ArchiveFormat,
+    encrypted: bool,
+}
+
 struct PasswordPrompt {
     archive_name: String,
-    target_mode: AppMode,
+    target: PasswordTarget,
+    preview_target: Option<PreviewTarget>,
     password: String,
     show_password: bool,
     error_message: Option<String>,
@@ -96,6 +113,37 @@ struct CompressPasswordPrompt {
     show_password: bool,
     error_message: Option<String>,
     just_opened: bool,
+}
+
+struct PreviewEntryRow {
+    info: ArchiveEntryInfo,
+    selected: bool,
+}
+
+struct ArchivePreviewState {
+    archive_name: String,
+    base_path: PathBuf,
+    volumes: Vec<PathBuf>,
+    format: ArchiveFormat,
+    encrypted: bool,
+    loading: bool,
+    error: Option<String>,
+    entries: Vec<PreviewEntryRow>,
+    search_query: String,
+    detected_single_root: Option<String>,
+    total_unpacked: u64,
+    total_files: usize,
+    total_dirs: usize,
+    cancel_flag: Arc<AtomicBool>,
+    rx: Option<Receiver<Result<Vec<ArchiveEntryInfo>, String>>>,
+}
+
+struct FirstRunIntroAnim {
+    started_at: Instant,
+    collapsing_from: Option<(Instant, Rect)>,
+    last_card_rect: Option<Rect>,
+    hovered: bool,
+    saved_hint: bool,
 }
 
 pub(crate) struct ArchiverApp {
@@ -118,12 +166,18 @@ pub(crate) struct ArchiverApp {
     compress_with_password: bool,
     current_archive_encrypted: bool,
     active_password: Option<String>,
+    pending_selected_paths: Option<HashSet<String>>,
 
     pending_archive: Option<PendingArchive>,
     password_prompt: Option<PasswordPrompt>,
     compress_password_prompt: Option<CompressPasswordPrompt>,
+    preview_modal: Option<ArchivePreviewState>,
     confirm_delete_source_modal: bool,
     verify_result_modal: Option<VerifyReport>,
+
+    first_run_anim: Option<FirstRunIntroAnim>,
+    settings_btn_rect: Option<Rect>,
+    settings_pulse_until: Option<Instant>,
 
     // Интеграция с Windows
     context_menu_enabled: bool,
@@ -171,6 +225,7 @@ impl ArchiverApp {
         let is_installed_app = win_shell::is_installed_version();
 
         let check_on_start = config.check_updates_on_start;
+        let show_intro = !config.first_run_hint_shown && initial_paths.is_empty();
 
         let mut app = Self {
             format: config.default_format,
@@ -190,11 +245,26 @@ impl ArchiverApp {
             compress_with_password: false,
             current_archive_encrypted: false,
             active_password: None,
+            pending_selected_paths: None,
             pending_archive: None,
             password_prompt: None,
             compress_password_prompt: None,
+            preview_modal: None,
             confirm_delete_source_modal: false,
             verify_result_modal: None,
+            first_run_anim: if show_intro {
+                Some(FirstRunIntroAnim {
+                    started_at: Instant::now(),
+                    collapsing_from: None,
+                    last_card_rect: None,
+                    hovered: false,
+                    saved_hint: false,
+                })
+            } else {
+                None
+            },
+            settings_btn_rect: None,
+            settings_pulse_until: None,
             context_menu_enabled,
             context_menu_needs_update,
             assoc_main_enabled,
@@ -413,14 +483,179 @@ impl ArchiverApp {
     }
 
     fn open_password_prompt(&mut self, error_message: Option<String>) {
+        let target = if self.mode == AppMode::Verify {
+            PasswordTarget::Verify
+        } else {
+            PasswordTarget::Extract
+        };
         self.password_prompt = Some(PasswordPrompt {
             archive_name: self.current_archive_display_name(),
-            target_mode: self.mode,
+            target,
+            preview_target: None,
             password: String::new(),
             show_password: true,
             error_message,
             just_opened: true,
         });
+    }
+
+    fn open_preview_password_prompt(
+        &mut self,
+        preview_target: PreviewTarget,
+        error_message: Option<String>,
+    ) {
+        let archive_name = preview_target
+            .base_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| preview_target.base_path.display().to_string());
+        self.password_prompt = Some(PasswordPrompt {
+            archive_name,
+            target: PasswordTarget::Preview,
+            preview_target: Some(preview_target),
+            password: String::new(),
+            show_password: true,
+            error_message,
+            just_opened: true,
+        });
+    }
+
+    fn open_archive_preview(
+        &mut self,
+        base_path: PathBuf,
+        volumes: Vec<PathBuf>,
+        format: ArchiveFormat,
+        encrypted: bool,
+        ctx: &egui::Context,
+    ) {
+        if let Some(prev) = self.preview_modal.take() {
+            prev.cancel_flag.store(true, Ordering::Relaxed);
+        }
+
+        if encrypted && self.active_password.is_none() {
+            self.open_preview_password_prompt(
+                PreviewTarget {
+                    base_path,
+                    volumes,
+                    format,
+                    encrypted,
+                },
+                None,
+            );
+            return;
+        }
+
+        let archive_name = base_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| base_path.display().to_string());
+
+        let (tx, rx) = mpsc::channel();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_clone = Arc::clone(&cancel_flag);
+        let volumes_clone = volumes.clone();
+        let password_clone = self.active_password.clone();
+        let ctx_clone = ctx.clone();
+
+        thread::spawn(move || {
+            let res = list_archive_contents(
+                &volumes_clone,
+                format,
+                password_clone.as_deref(),
+                &cancel_clone,
+            );
+            let _ = tx.send(res);
+            ctx_clone.request_repaint();
+        });
+
+        self.preview_modal = Some(ArchivePreviewState {
+            archive_name,
+            base_path,
+            volumes,
+            format,
+            encrypted,
+            loading: true,
+            error: None,
+            entries: Vec::new(),
+            search_query: String::new(),
+            detected_single_root: None,
+            total_unpacked: 0,
+            total_files: 0,
+            total_dirs: 0,
+            cancel_flag,
+            rx: Some(rx),
+        });
+    }
+
+    fn poll_archive_preview(&mut self) {
+        let Some(state) = self.preview_modal.as_mut() else {
+            return;
+        };
+        let mut received: Option<Result<Vec<ArchiveEntryInfo>, String>> = None;
+        if let Some(rx) = &state.rx {
+            if let Ok(res) = rx.try_recv() {
+                received = Some(res);
+            }
+        }
+        let Some(res) = received else {
+            return;
+        };
+
+        state.loading = false;
+        state.rx = None;
+
+        match res {
+            Ok(entries) => {
+                let single_root = detect_single_root_folder(
+                    entries.iter().map(|e| (e.path.as_str(), e.is_dir)),
+                );
+                let mut total_unpacked = 0u64;
+                let mut total_files = 0usize;
+                let mut total_dirs = 0usize;
+                let mut rows = Vec::with_capacity(entries.len());
+                for info in entries {
+                    if info.is_dir {
+                        total_dirs += 1;
+                    } else {
+                        total_files += 1;
+                        total_unpacked = total_unpacked.saturating_add(info.unpacked_size);
+                    }
+                    rows.push(PreviewEntryRow {
+                        info,
+                        selected: true,
+                    });
+                }
+                state.detected_single_root = single_root;
+                state.total_unpacked = total_unpacked;
+                state.total_files = total_files;
+                state.total_dirs = total_dirs;
+                state.entries = rows;
+            }
+            Err(err) if err.contains(CANCELLED_MARKER) => {}
+            Err(err)
+                if err.contains(BAD_PASSWORD_MARKER)
+                    || err.contains(PASSWORD_REQUIRED_MARKER) =>
+            {
+                let bad_pw = err.contains(BAD_PASSWORD_MARKER);
+                let target = PreviewTarget {
+                    base_path: state.base_path.clone(),
+                    volumes: state.volumes.clone(),
+                    format: state.format,
+                    encrypted: true,
+                };
+                self.active_password = None;
+                self.preview_modal = None;
+                let err_msg = if bad_pw {
+                    Some("Неверный пароль. Проверь раскладку и попробуй ещё раз.".to_string())
+                } else {
+                    None
+                };
+                self.open_preview_password_prompt(target, err_msg);
+            }
+            Err(err) => {
+                state.error = Some(err);
+            }
+        }
     }
 
     fn open_compress_password_prompt(&mut self) {
@@ -541,12 +776,24 @@ impl ArchiverApp {
         encrypted: bool,
         ctx: &egui::Context,
     ) {
+        self.active_password = None;
+        self.pending_selected_paths = None;
+        self.start_extract_task(base_path, volumes, fmt, encrypted, ctx);
+    }
+
+    fn start_extract_task(
+        &mut self,
+        base_path: PathBuf,
+        volumes: Vec<PathBuf>,
+        fmt: ArchiveFormat,
+        encrypted: bool,
+        ctx: &egui::Context,
+    ) {
         self.inputs = volumes;
         self.mode = AppMode::Extract;
         self.format = fmt;
         self.compress_with_password = false;
         self.current_archive_encrypted = encrypted;
-        self.active_password = None;
         self.output_name = strip_archive_ext(&base_path);
         self.is_error = false;
         self.last_task_succeeded = false;
@@ -570,6 +817,7 @@ impl ArchiverApp {
         self.compress_with_password = false;
         self.current_archive_encrypted = encrypted;
         self.active_password = None;
+        self.pending_selected_paths = None;
         self.output_name = strip_archive_ext(&base_path);
         self.is_error = false;
         self.last_task_succeeded = false;
@@ -586,6 +834,7 @@ impl ArchiverApp {
         self.mode = AppMode::Compress;
         self.current_archive_encrypted = false;
         self.active_password = None;
+        self.pending_selected_paths = None;
         if !self.format.can_compress() {
             self.format = self.config.default_format;
         }
@@ -779,6 +1028,10 @@ impl ArchiverApp {
         let smart_skip = self.config.smart_skip_media_zip;
         let verify_after_compress = self.config.verify_integrity_enabled;
         let delete_source_after_extract = self.config.delete_source_after_extract;
+        let extract_options = ExtractOptions {
+            strip_duplicate_root: self.config.strip_duplicate_root_folder,
+            selected_paths: self.pending_selected_paths.clone(),
+        };
         let password = self.active_password.clone();
         let compress_with_password = self.compress_with_password;
         let threads = self.effective_threads();
@@ -838,6 +1091,7 @@ impl ArchiverApp {
                         format,
                         password.as_deref(),
                         delete_source_after_extract,
+                        extract_options,
                         threads,
                         Arc::clone(&cancel_flag),
                         tx.clone(),
@@ -966,6 +1220,7 @@ impl ArchiverApp {
                         self.progress = None;
                         self.eta_secs = None;
                         self.active_password = None;
+                        self.pending_selected_paths = None;
                         self.status_text = summary;
                         self.last_result_path = result_path;
                         if verify_report.is_some() {
@@ -1020,6 +1275,7 @@ impl ArchiverApp {
                         self.progress = None;
                         self.eta_secs = None;
                         self.active_password = None;
+                        self.pending_selected_paths = None;
                         self.status_text = "Операция отменена пользователем.".to_string();
                         finished = true;
                     }
@@ -1030,6 +1286,7 @@ impl ArchiverApp {
                         self.progress = None;
                         self.eta_secs = None;
                         self.active_password = None;
+                        self.pending_selected_paths = None;
                         self.status_text = format!("Ошибка: {err}");
                         finished = true;
                     }
@@ -1090,9 +1347,44 @@ impl ArchiverApp {
                     .min_size(Vec2::new(96.0_f32, 30.0_f32))
                     .rounding(Rounding::same(6.0_f32));
 
-                if ui.add_enabled(!self.is_busy, btn).clicked() {
+                let nav_resp = ui.add_enabled(!self.is_busy, btn);
+                if self.view == ActiveView::Main {
+                    self.settings_btn_rect = Some(nav_resp.rect);
+                    if let Some(pulse_start) = self.settings_pulse_until {
+                        let dt = pulse_start.elapsed().as_secs_f32();
+                        if dt < 0.85_f32 {
+                            let progress = (dt / 0.85_f32).clamp(0.0_f32, 1.0_f32);
+                            let fade = 1.0_f32 - progress;
+                            let expand = 6.0_f32 * progress;
+                            let ring_rect = nav_resp.rect.expand(expand);
+                            let alpha = (210.0_f32 * fade).round() as u8;
+                            ui.painter().rect_stroke(
+                                ring_rect,
+                                Rounding::same(8.0_f32 + expand * 0.5_f32),
+                                Stroke::new(
+                                    2.5_f32 * (1.0_f32 - 0.35_f32 * progress),
+                                    Color32::from_rgba_unmultiplied(
+                                        p.accent.r(),
+                                        p.accent.g(),
+                                        p.accent.b(),
+                                        alpha,
+                                    ),
+                                ),
+                            );
+                            ctx.request_repaint();
+                        } else {
+                            self.settings_pulse_until = None;
+                        }
+                    }
+                }
+                if nav_resp.clicked() {
                     if next_view == ActiveView::Settings {
                         self.refresh_shell_status();
+                        if self.first_run_anim.take().is_some() && !self.config.first_run_hint_shown
+                        {
+                            self.config.first_run_hint_shown = true;
+                            save_config(&self.config);
+                        }
                     }
                     self.view = next_view;
                 }
@@ -1485,6 +1777,26 @@ impl ArchiverApp {
 
                 if ui
                     .checkbox(
+                        &mut self.config.strip_duplicate_root_folder,
+                        "Убирать дубликат корневой папки при распаковке (если в архиве одна папка — не создавать обёртку)",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if ui
+                    .checkbox(
+                        &mut self.config.archive_preview_enabled,
+                        "Просмотр содержимого архива (показывать кнопку списка файлов и выборочной распаковки)",
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+
+                if ui
+                    .checkbox(
                         &mut self.config.overwrite_existing,
                         "Перезаписывать существующие файлы (если выключено — добавит «(1)» к имени)",
                     )
@@ -1752,6 +2064,7 @@ impl ArchiverApp {
                             self.compress_with_password = false;
                             self.current_archive_encrypted = false;
                             self.active_password = None;
+                            self.pending_selected_paths = None;
                             if !self.format.can_compress() {
                                 self.format = self.config.default_format;
                             }
@@ -1802,6 +2115,7 @@ impl ArchiverApp {
 
                 if let Some(idx) = remove_idx {
                     self.inputs.remove(idx);
+                    self.pending_selected_paths = None;
                     if self.inputs.is_empty() {
                         self.output_name.clear();
                         self.mode = AppMode::Compress;
@@ -1841,6 +2155,7 @@ impl ArchiverApp {
                         ui.selectable_value(&mut self.mode, AppMode::Compress, "Переупаковать");
                     });
                     if old_mode != self.mode {
+                        self.pending_selected_paths = None;
                         if self.mode == AppMode::Compress {
                             self.active_password = None;
                             self.compress_with_password = false;
@@ -1849,6 +2164,33 @@ impl ArchiverApp {
                             }
                         }
                         self.suggest_output_name();
+                    }
+
+                    if self.config.archive_preview_enabled {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.is_busy,
+                                    egui::Button::new("Содержимое")
+                                        .min_size(Vec2::new(104.0_f32, 26.0_f32))
+                                        .rounding(Rounding::same(5.0_f32)),
+                                )
+                                .clicked()
+                            {
+                                let base_path = parse_volume_path(&self.inputs[0])
+                                    .map(|v| v.base_path)
+                                    .unwrap_or_else(|| self.inputs[0].clone());
+                                let fmt =
+                                    ArchiveFormat::from_path(&base_path).unwrap_or(self.format);
+                                self.open_archive_preview(
+                                    base_path,
+                                    self.inputs.clone(),
+                                    fmt,
+                                    self.current_archive_encrypted,
+                                    ctx,
+                                );
+                            }
+                        });
                     }
                 });
             }
@@ -2203,8 +2545,16 @@ impl ArchiverApp {
             .map(|d| d.join(strip_archive_ext(&base_path)).display().to_string())
             .unwrap_or_else(|| strip_archive_ext(&base_path));
         let show_verify = self.config.verify_integrity_enabled;
+        let show_preview = self.config.archive_preview_enabled;
 
-        let win_w = modal_fixed_width(ctx, 540.0_f32);
+        let desired_w = if show_preview && show_verify {
+            616.0_f32
+        } else if show_preview || show_verify {
+            540.0_f32
+        } else {
+            455.0_f32
+        };
+        let win_w = modal_fixed_width(ctx, desired_w);
         let mut action: Option<u8> = None;
 
         egui::Window::new("Обнаружен архив")
@@ -2264,18 +2614,30 @@ impl ArchiverApp {
                             .color(Color32::WHITE),
                     )
                     .fill(p.accent)
-                    .min_size(Vec2::new(118.0_f32, 34.0_f32))
+                    .min_size(Vec2::new(110.0_f32, 34.0_f32))
                     .rounding(Rounding::same(6.0_f32));
 
                     if ui.add(extract_btn).clicked() {
                         action = Some(1);
                     }
 
+                    if show_preview
+                        && ui
+                            .add(
+                                egui::Button::new("Содержимое")
+                                    .min_size(Vec2::new(98.0_f32, 34.0_f32))
+                                    .rounding(Rounding::same(6.0_f32)),
+                            )
+                            .clicked()
+                    {
+                        action = Some(5);
+                    }
+
                     if show_verify
                         && ui
                             .add(
                                 egui::Button::new("Проверить")
-                                    .min_size(Vec2::new(98.0_f32, 34.0_f32))
+                                    .min_size(Vec2::new(92.0_f32, 34.0_f32))
                                     .rounding(Rounding::same(6.0_f32)),
                             )
                             .clicked()
@@ -2285,8 +2647,8 @@ impl ArchiverApp {
 
                     if ui
                         .add(
-                            egui::Button::new("Добавить к упаковке")
-                                .min_size(Vec2::new(156.0_f32, 34.0_f32))
+                            egui::Button::new("К упаковке")
+                                .min_size(Vec2::new(96.0_f32, 34.0_f32))
                                 .rounding(Rounding::same(6.0_f32)),
                         )
                         .clicked()
@@ -2297,7 +2659,7 @@ impl ArchiverApp {
                     if ui
                         .add(
                             egui::Button::new("Отмена")
-                                .min_size(Vec2::new(78.0_f32, 34.0_f32))
+                                .min_size(Vec2::new(72.0_f32, 34.0_f32))
                                 .rounding(Rounding::same(6.0_f32)),
                         )
                         .clicked()
@@ -2323,6 +2685,19 @@ impl ArchiverApp {
                 self.pending_archive = None;
                 self.setup_verify_and_start(base_path, volumes, archive_fmt, encrypted, ctx);
             }
+            Some(5) => {
+                self.pending_archive = None;
+                self.inputs = volumes.clone();
+                self.mode = AppMode::Extract;
+                self.format = archive_fmt;
+                self.compress_with_password = false;
+                self.current_archive_encrypted = encrypted;
+                self.active_password = None;
+                self.pending_selected_paths = None;
+                self.output_name = strip_archive_ext(&base_path);
+                self.trigger_size_recalc(ctx);
+                self.open_archive_preview(base_path, volumes, archive_fmt, encrypted, ctx);
+            }
             _ => {}
         }
     }
@@ -2333,13 +2708,14 @@ impl ArchiverApp {
         }
 
         let win_w = modal_fixed_width(ctx, 460.0_f32);
-        let mut submitted_password: Option<String> = None;
+        let mut submitted: Option<(String, PasswordTarget, Option<PreviewTarget>)> = None;
         let mut cancelled = false;
 
         if let Some(prompt) = self.password_prompt.as_mut() {
-            let action_btn_text = match prompt.target_mode {
-                AppMode::Verify => "Проверить",
-                _ => "Распаковать",
+            let action_btn_text = match prompt.target {
+                PasswordTarget::Verify => "Проверить",
+                PasswordTarget::Preview => "Показать",
+                PasswordTarget::Extract => "Распаковать",
             };
 
             egui::Window::new("Архив защищён паролем")
@@ -2395,7 +2771,11 @@ impl ArchiverApp {
 
                     let can_submit = !prompt.password.is_empty();
                     if enter_pressed && can_submit {
-                        submitted_password = Some(prompt.password.clone());
+                        submitted = Some((
+                            prompt.password.clone(),
+                            prompt.target,
+                            prompt.preview_target.take(),
+                        ));
                     } else if esc_pressed {
                         cancelled = true;
                     }
@@ -2416,7 +2796,11 @@ impl ArchiverApp {
                         .rounding(Rounding::same(6.0_f32));
 
                         if ui.add_enabled(can_submit, ok_btn).clicked() {
-                            submitted_password = Some(prompt.password.clone());
+                            submitted = Some((
+                                prompt.password.clone(),
+                                prompt.target,
+                                prompt.preview_target.take(),
+                            ));
                         }
 
                         if ui
@@ -2433,13 +2817,29 @@ impl ArchiverApp {
                 });
         }
 
-        if let Some(pw) = submitted_password {
+        if let Some((pw, target, preview_target)) = submitted {
             self.password_prompt = None;
             self.active_password = Some(pw);
-            self.start_task(ctx);
+            match target {
+                PasswordTarget::Preview => {
+                    if let Some(pt) = preview_target {
+                        self.open_archive_preview(
+                            pt.base_path,
+                            pt.volumes,
+                            pt.format,
+                            pt.encrypted,
+                            ctx,
+                        );
+                    }
+                }
+                PasswordTarget::Extract | PasswordTarget::Verify => {
+                    self.start_task(ctx);
+                }
+            }
         } else if cancelled {
             self.password_prompt = None;
             self.active_password = None;
+            self.pending_selected_paths = None;
             self.is_error = false;
             self.status_text = "Ввод пароля отменён.".to_string();
         }
@@ -2769,6 +3169,606 @@ impl ArchiverApp {
             self.verify_result_modal = None;
         }
     }
+
+    fn render_archive_preview_modal(&mut self, ctx: &egui::Context, p: Palette) {
+        if self.preview_modal.is_none() {
+            return;
+        }
+
+        let win_w = modal_fixed_width(ctx, 640.0_f32);
+        let mut close_modal = false;
+        let mut extract_action: Option<(PathBuf, Vec<PathBuf>, ArchiveFormat, bool, Option<HashSet<String>>)> =
+            None;
+
+        if let Some(state) = self.preview_modal.as_mut() {
+            let esc_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc_pressed {
+                close_modal = true;
+            }
+
+            let parts_note = if state.volumes.len() > 1 {
+                format!("  •  частей: {}", state.volumes.len())
+            } else {
+                String::new()
+            };
+
+            egui::Window::new(format!("Содержимое: {}", state.archive_name))
+                .collapsible(false)
+                .resizable(false)
+                .movable(false)
+                .min_width(win_w).max_width(win_w)
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.set_width(win_w - 16.0_f32);
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0_f32, 8.0_f32);
+
+                    let meta_line = format!(
+                        "{}{parts_note}{}",
+                        state.format.short_label(),
+                        if state.encrypted { "  •  под паролем" } else { "" }
+                    );
+                    ui.label(RichText::new(meta_line).size(12.5_f32).color(p.text_muted));
+
+                    if state.loading {
+                        ui.add_space(12.0_f32);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Чтение списка файлов из архива...");
+                        });
+                        ui.add_space(12.0_f32);
+                    } else if let Some(err) = &state.error {
+                        ui.label(
+                            RichText::new(format!("Не удалось прочитать содержимое: {err}"))
+                                .size(13.0_f32)
+                                .color(p.error),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!(
+                                "Файлов: {}  •  Папок: {}  •  Общий объём: {}",
+                                state.total_files,
+                                state.total_dirs,
+                                format_bytes(state.total_unpacked)
+                            ))
+                            .size(12.5_f32)
+                            .color(p.text_primary),
+                        );
+
+                        if self.config.strip_duplicate_root_folder {
+                            if let Some(root) = &state.detected_single_root {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Общая корневая папка «{root}» будет убрана при распаковке."
+                                    ))
+                                    .size(12.0_f32)
+                                    .color(p.accent),
+                                );
+                            }
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut state.search_query)
+                                    .hint_text("Поиск по имени или пути...")
+                                    .desired_width(240.0_f32),
+                            );
+                            if !state.search_query.is_empty() && ui.button("×").clicked() {
+                                state.search_query.clear();
+                            }
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Снять всё").clicked() {
+                                    let q_lower = state.search_query.trim().to_lowercase();
+                                    for row in &mut state.entries {
+                                        if q_lower.is_empty()
+                                            || row.info.path.to_lowercase().contains(&q_lower)
+                                        {
+                                            row.selected = false;
+                                        }
+                                    }
+                                    sync_preview_dir_selection(&mut state.entries);
+                                }
+                                if ui.button("Выбрать всё").clicked() {
+                                    let q_lower = state.search_query.trim().to_lowercase();
+                                    for row in &mut state.entries {
+                                        if q_lower.is_empty()
+                                            || row.info.path.to_lowercase().contains(&q_lower)
+                                        {
+                                            row.selected = true;
+                                        }
+                                    }
+                                    if !q_lower.is_empty() {
+                                        sync_preview_dir_selection(&mut state.entries);
+                                    }
+                                }
+                            });
+                        });
+
+                        let q_lower = state.search_query.trim().to_lowercase();
+                        let filtered_indices: Vec<usize> = state
+                            .entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, row)| {
+                                q_lower.is_empty() || row.info.path.to_lowercase().contains(&q_lower)
+                            })
+                            .map(|(i, _)| i)
+                            .collect();
+
+                        let mut toggled: Option<(usize, bool)> = None;
+                        let row_h = 22.0_f32;
+                        let total_w = ui.available_width();
+
+                        Frame::default()
+                            .fill(p.drop_bg)
+                            .stroke(Stroke::new(1.0_f32, p.border))
+                            .rounding(Rounding::same(6.0_f32))
+                            .inner_margin(Margin::symmetric(8.0_f32, 6.0_f32))
+                            .show(ui, |ui| {
+                                ui.set_width(total_w - 16.0_f32);
+                                if filtered_indices.is_empty() {
+                                    ui.add_space(8.0_f32);
+                                    ui.label(
+                                        RichText::new("Нет записей по текущему фильтру.")
+                                            .size(12.5_f32)
+                                            .color(p.text_muted),
+                                    );
+                                    ui.add_space(8.0_f32);
+                                } else {
+                                    egui::ScrollArea::vertical()
+                                        .max_height(260.0_f32)
+                                        .auto_shrink([false, false])
+                                        .show_rows(ui, row_h, filtered_indices.len(), |ui, range| {
+                                            for row_pos in range {
+                                                let entry_idx = filtered_indices[row_pos];
+                                                let row = &mut state.entries[entry_idx];
+                                                ui.allocate_ui_with_layout(
+                                                    Vec2::new(ui.available_width(), row_h),
+                                                    egui::Layout::left_to_right(egui::Align::Center),
+                                                    |ui| {
+                                                        if ui.checkbox(&mut row.selected, "").changed() {
+                                                            toggled = Some((entry_idx, row.selected));
+                                                        }
+                                                        let kind_lbl = if row.info.is_dir {
+                                                            "[Папка]"
+                                                        } else {
+                                                            "[Файл]"
+                                                        };
+                                                        let kind_col = if row.info.is_dir {
+                                                            p.accent
+                                                        } else {
+                                                            p.text_muted
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(kind_lbl)
+                                                                .size(11.5_f32)
+                                                                .color(kind_col),
+                                                        );
+
+                                                        let size_str = if row.info.is_dir {
+                                                            "—".to_string()
+                                                        } else if row.info.encrypted {
+                                                            format!("{} *", format_bytes(row.info.unpacked_size))
+                                                        } else {
+                                                            format_bytes(row.info.unpacked_size)
+                                                        };
+                                                        let size_w = 88.0_f32;
+                                                        let path_w = (ui.available_width() - size_w - 8.0_f32).max(90.0_f32);
+                                                        let hover_info = match row.info.compressed_size {
+                                                            Some(csz) if !row.info.is_dir => format!(
+                                                                "{}\nРазмер: {} (в архиве: {})",
+                                                                row.info.path,
+                                                                format_bytes(row.info.unpacked_size),
+                                                                format_bytes(csz),
+                                                            ),
+                                                            _ => row.info.path.clone(),
+                                                        };
+                                                        ui.add_sized(
+                                                            Vec2::new(path_w, row_h),
+                                                            egui::Label::new(
+                                                                RichText::new(&row.info.path)
+                                                                    .size(12.5_f32)
+                                                                    .color(p.text_primary),
+                                                            )
+                                                            .truncate(),
+                                                        )
+                                                        .on_hover_text(hover_info);
+
+                                                        ui.with_layout(
+                                                            egui::Layout::right_to_left(egui::Align::Center),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    RichText::new(size_str)
+                                                                        .size(11.5_f32)
+                                                                        .color(p.text_muted),
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            }
+                                        });
+                                }
+                            });
+
+                        if let Some((changed_idx, new_val)) = toggled {
+                            if state.entries[changed_idx].info.is_dir {
+                                let prefix = format!("{}/", state.entries[changed_idx].info.path);
+                                for row in &mut state.entries {
+                                    if row.info.path.starts_with(&prefix) {
+                                        row.selected = new_val;
+                                    }
+                                }
+                            }
+                            sync_preview_dir_selection(&mut state.entries);
+                        }
+                    }
+
+                    let selected_rows = state.entries.iter().filter(|r| r.selected).count();
+                    let selected_files = state
+                        .entries
+                        .iter()
+                        .filter(|r| r.selected && !r.info.is_dir)
+                        .count();
+                    let selected_bytes: u64 = state
+                        .entries
+                        .iter()
+                        .filter(|r| r.selected && !r.info.is_dir)
+                        .map(|r| r.info.unpacked_size)
+                        .sum();
+
+                    ui.add_space(4.0_f32);
+                    ui.horizontal(|ui| {
+                        let all_selected =
+                            !state.entries.is_empty() && selected_rows == state.entries.len();
+                        let can_extract = !state.loading
+                            && state.error.is_none()
+                            && selected_rows > 0;
+                        let btn_text = if state.loading {
+                            "Загрузка...".to_string()
+                        } else if all_selected {
+                            "Распаковать всё".to_string()
+                        } else if selected_files > 0 {
+                            format!(
+                                "Распаковать выбранное ({selected_files} • {})",
+                                format_bytes(selected_bytes)
+                            )
+                        } else {
+                            format!("Распаковать выбранное ({selected_rows})")
+                        };
+
+                        let extract_btn = egui::Button::new(
+                            RichText::new(btn_text)
+                                .strong()
+                                .color(if can_extract { Color32::WHITE } else { p.text_muted }),
+                        )
+                        .fill(if can_extract { p.accent } else { p.btn_bg })
+                        .min_size(Vec2::new(190.0_f32, 34.0_f32))
+                        .rounding(Rounding::same(6.0_f32));
+
+                        if ui.add_enabled(can_extract, extract_btn).clicked() {
+                            let selection = if all_selected {
+                                None
+                            } else {
+                                Some(
+                                    state
+                                        .entries
+                                        .iter()
+                                        .filter(|r| r.selected)
+                                        .map(|r| r.info.path.clone())
+                                        .collect(),
+                                )
+                            };
+                            extract_action = Some((
+                                state.base_path.clone(),
+                                state.volumes.clone(),
+                                state.format,
+                                state.encrypted,
+                                selection,
+                            ));
+                        }
+
+                        if ui
+                            .add(
+                                egui::Button::new("Закрыть")
+                                    .min_size(Vec2::new(96.0_f32, 34.0_f32))
+                                    .rounding(Rounding::same(6.0_f32)),
+                            )
+                            .clicked()
+                        {
+                            close_modal = true;
+                        }
+                    });
+                });
+        }
+
+        if let Some((base_path, volumes, fmt, encrypted, sel)) = extract_action {
+            self.preview_modal = None;
+            self.pending_selected_paths = sel;
+            self.start_extract_task(base_path, volumes, fmt, encrypted, ctx);
+        } else if close_modal {
+            if let Some(state) = self.preview_modal.take() {
+                state.cancel_flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn render_first_run_anim(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some(mut anim) = self.first_run_anim.take() else {
+            return;
+        };
+
+        if !anim.saved_hint && anim.started_at.elapsed().as_secs_f32() >= 0.6_f32 {
+            self.config.first_run_hint_shown = true;
+            save_config(&self.config);
+            anim.saved_hint = true;
+        }
+
+        let screen = ctx.screen_rect();
+        let target_rect = self.settings_btn_rect.unwrap_or_else(|| {
+            Rect::from_min_size(
+                Pos2::new(screen.right() - 112.0_f32, screen.top() + 16.0_f32),
+                Vec2::new(96.0_f32, 30.0_f32),
+            )
+        });
+        let card_w = (screen.width() - 56.0_f32).clamp(320.0_f32, 460.0_f32);
+        let fallback_card =
+            Rect::from_center_size(screen.center(), Vec2::new(card_w, 198.0_f32));
+
+        const FADE_IN_SECS: f32 = 0.45_f32;
+        const AUTO_HOLD_UNTIL: f32 = 4.4_f32;
+        const COLLAPSE_SECS: f32 = 0.55_f32;
+
+        if anim.collapsing_from.is_none()
+            && !anim.hovered
+            && anim.started_at.elapsed().as_secs_f32() >= AUTO_HOLD_UNTIL
+        {
+            let start_rect = anim.last_card_rect.unwrap_or(fallback_card);
+            anim.collapsing_from = Some((Instant::now(), start_rect));
+        }
+
+        if let Some((collapse_start, start_rect)) = anim.collapsing_from {
+            let p_raw = (collapse_start.elapsed().as_secs_f32() / COLLAPSE_SECS).clamp(0.0_f32, 1.0_f32);
+            if p_raw >= 1.0_f32 {
+                if !self.config.first_run_hint_shown {
+                    self.config.first_run_hint_shown = true;
+                    save_config(&self.config);
+                }
+                self.settings_pulse_until = Some(Instant::now());
+                return;
+            }
+
+            let ease = ease_in_out_cubic(p_raw);
+            let card_alpha = if p_raw < 0.72_f32 {
+                1.0_f32
+            } else {
+                ((1.0_f32 - p_raw) / 0.28_f32).clamp(0.0_f32, 1.0_f32)
+            };
+            let dim_alpha = 1.0_f32 - ease;
+
+            let max_dim = match self.config.theme {
+                ThemeMode::Dark => 105.0_f32,
+                ThemeMode::Light => 65.0_f32,
+            };
+            let bg_painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Middle,
+                egui::Id::new("intro_collapse_dim"),
+            ));
+            bg_painter.rect_filled(
+                screen,
+                Rounding::ZERO,
+                Color32::from_rgba_unmultiplied(0, 0, 0, (max_dim * dim_alpha).round() as u8),
+            );
+
+            let cur_center = start_rect.center().lerp(target_rect.center(), ease);
+            let cur_size = Vec2::new(
+                egui::lerp(start_rect.width()..=target_rect.width(), ease),
+                egui::lerp(start_rect.height()..=target_rect.height(), ease),
+            );
+            let cur_rect = Rect::from_center_size(cur_center, cur_size);
+            let cur_round = Rounding::same(egui::lerp(10.0_f32..=6.0_f32, ease));
+
+            let fg = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::new("intro_collapse_card"),
+            ));
+            fg.rect_filled(cur_rect, cur_round, color_with_alpha(p.card_bg, 0.96_f32 * card_alpha));
+            fg.rect_stroke(
+                cur_rect,
+                cur_round,
+                Stroke::new(1.5_f32, color_with_alpha(p.accent, 0.9_f32 * card_alpha)),
+            );
+
+            let halo_alpha = (0.35_f32 + 0.65_f32 * ease).clamp(0.0_f32, 1.0_f32);
+            fg.rect_stroke(
+                target_rect.expand(3.0_f32),
+                Rounding::same(8.0_f32),
+                Stroke::new(2.0_f32, color_with_alpha(p.accent, halo_alpha)),
+            );
+
+            self.first_run_anim = Some(anim);
+            ctx.request_repaint();
+            return;
+        }
+
+        let elapsed = anim.started_at.elapsed().as_secs_f32();
+        let enter = ease_out_cubic((elapsed / FADE_IN_SECS).clamp(0.0_f32, 1.0_f32));
+        let max_dim = match self.config.theme {
+            ThemeMode::Dark => 110.0_f32,
+            ThemeMode::Light => 68.0_f32,
+        };
+
+        let mut click_outside = false;
+        egui::Area::new(egui::Id::new("intro_backdrop_area"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let resp = ui.allocate_rect(screen, egui::Sense::click());
+                ui.painter().rect_filled(
+                    screen,
+                    Rounding::ZERO,
+                    Color32::from_rgba_unmultiplied(0, 0, 0, (max_dim * enter).round() as u8),
+                );
+                if resp.clicked() {
+                    click_outside = true;
+                }
+            });
+
+        let pulse = 0.5_f32 + 0.5_f32 * (elapsed * 4.5_f32).sin();
+        let fg_spotlight = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Foreground,
+            egui::Id::new("intro_target_spotlight"),
+        ));
+        fg_spotlight.rect_filled(
+            target_rect.expand(2.0_f32),
+            Rounding::same(7.0_f32),
+            color_with_alpha(p.accent, (0.14_f32 + 0.14_f32 * pulse) * enter),
+        );
+        fg_spotlight.rect_stroke(
+            target_rect.expand(2.0_f32 + 3.0_f32 * pulse),
+            Rounding::same(8.0_f32),
+            Stroke::new(
+                2.0_f32,
+                color_with_alpha(p.accent, (0.55_f32 + 0.45_f32 * pulse) * enter),
+            ),
+        );
+
+        let mut open_settings_now = false;
+        let mut collapse_now = click_outside
+            || ctx.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter));
+
+        let y_offset = (1.0_f32 - enter) * 18.0_f32;
+        let area_resp = egui::Area::new(egui::Id::new("first_run_intro_card"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::new(0.0_f32, y_offset))
+            .show(ctx, |ui| {
+                Frame::default()
+                    .fill(color_with_alpha(p.card_bg, enter))
+                    .stroke(Stroke::new(1.5_f32, color_with_alpha(p.accent, 0.85_f32 * enter)))
+                    .rounding(Rounding::same(10.0_f32))
+                    .inner_margin(Margin::same(18.0_f32))
+                    .show(ui, |ui| {
+                        ui.set_width(card_w - 36.0_f32);
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0_f32, 10.0_f32);
+
+                        ui.label(
+                            RichText::new(format!("RUSTARCH v{CURRENT_VERSION}"))
+                                .size(11.0_f32)
+                                .strong()
+                                .color(color_with_alpha(p.accent, enter)),
+                        );
+                        ui.label(
+                            RichText::new("Здравствуйте!")
+                                .size(21.0_f32)
+                                .strong()
+                                .color(color_with_alpha(p.text_primary, enter)),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(
+                                    "Рекомендуем заглянуть в Настройки — там можно включить контекстное меню ПКМ, ассоциации файлов, просмотр содержимого архивов и удаление дубликата корневой папки.",
+                                )
+                                .size(13.0_f32)
+                                .color(color_with_alpha(p.text_primary, 0.92_f32 * enter)),
+                            )
+                            .wrap(),
+                        );
+
+                        let hold_frac = if elapsed <= FADE_IN_SECS {
+                            1.0_f32
+                        } else {
+                            (1.0_f32
+                                - (elapsed - FADE_IN_SECS) / (AUTO_HOLD_UNTIL - FADE_IN_SECS))
+                                .clamp(0.0_f32, 1.0_f32)
+                        };
+                        let (bar_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(ui.available_width(), 4.0_f32),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(
+                            bar_rect,
+                            Rounding::same(2.0_f32),
+                            color_with_alpha(p.bar_track, enter),
+                        );
+                        let fill_w = (bar_rect.width() * hold_frac).max(0.0_f32);
+                        if fill_w > 1.0_f32 {
+                            ui.painter().rect_filled(
+                                Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 4.0_f32)),
+                                Rounding::same(2.0_f32),
+                                color_with_alpha(p.accent, 0.9_f32 * enter),
+                            );
+                        }
+
+                        ui.add_space(2.0_f32);
+                        ui.horizontal(|ui| {
+                            let settings_btn = egui::Button::new(
+                                RichText::new("Открыть настройки")
+                                    .strong()
+                                    .color(color_with_alpha(Color32::WHITE, enter)),
+                            )
+                            .fill(color_with_alpha(p.accent, enter))
+                            .min_size(Vec2::new(165.0_f32, 34.0_f32))
+                            .rounding(Rounding::same(6.0_f32));
+
+                            if ui.add(settings_btn).clicked() {
+                                open_settings_now = true;
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Понятно")
+                                            .color(color_with_alpha(p.text_primary, enter)),
+                                    )
+                                    .min_size(Vec2::new(100.0_f32, 34.0_f32))
+                                    .rounding(Rounding::same(6.0_f32)),
+                                )
+                                .clicked()
+                            {
+                                collapse_now = true;
+                            }
+                        });
+                    });
+            });
+
+        let card_rect = area_resp.response.rect;
+        anim.last_card_rect = Some(card_rect);
+        anim.hovered = area_resp.response.hovered();
+
+        let cue_start = Pos2::new(card_rect.right() - 18.0_f32, card_rect.top() + 8.0_f32);
+        let cue_end = Pos2::new(target_rect.left() - 6.0_f32, target_rect.center().y);
+        if (cue_end - cue_start).length() > 24.0_f32 {
+            draw_dashed_line(
+                &fg_spotlight,
+                cue_start,
+                cue_end,
+                Stroke::new(
+                    1.5_f32,
+                    color_with_alpha(p.accent, (0.45_f32 + 0.35_f32 * pulse) * enter),
+                ),
+                6.0_f32,
+                5.0_f32,
+            );
+        }
+
+        if open_settings_now {
+            if !self.config.first_run_hint_shown {
+                self.config.first_run_hint_shown = true;
+                save_config(&self.config);
+            }
+            self.refresh_shell_status();
+            self.view = ActiveView::Settings;
+            self.settings_pulse_until = Some(Instant::now());
+            return;
+        }
+
+        if collapse_now {
+            anim.collapsing_from = Some((Instant::now(), card_rect));
+        }
+
+        self.first_run_anim = Some(anim);
+        ctx.request_repaint();
+    }
 }
 
 impl eframe::App for ArchiverApp {
@@ -2776,15 +3776,16 @@ impl eframe::App for ArchiverApp {
         self.poll_worker(ctx);
         self.poll_updates();
         self.poll_size_calc();
+        self.poll_archive_preview();
 
         let p = Palette::for_theme(self.config.theme);
         let modal_open = self.pending_archive.is_some()
             || self.password_prompt.is_some()
             || self.compress_password_prompt.is_some()
+            || self.preview_modal.is_some()
             || self.confirm_delete_source_modal
             || self.verify_result_modal.is_some();
 
-        let is_hovering = !modal_open && ctx.input(|i| !i.raw.hovered_files.is_empty());
         let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -2793,14 +3794,33 @@ impl eframe::App for ArchiverApp {
                 .collect()
         });
         if !dropped_paths.is_empty() && !modal_open {
+            if self.first_run_anim.take().is_some() && !self.config.first_run_hint_shown {
+                self.config.first_run_hint_shown = true;
+                save_config(&self.config);
+            }
             self.view = ActiveView::Main;
             self.add_paths(dropped_paths, true, ctx);
         }
 
+        if modal_open && self.first_run_anim.is_some() {
+            self.first_run_anim = None;
+            if !self.config.first_run_hint_shown {
+                self.config.first_run_hint_shown = true;
+                save_config(&self.config);
+            }
+        }
+
+        let intro_blocking = self
+            .first_run_anim
+            .as_ref()
+            .is_some_and(|a| a.collapsing_from.is_none());
+        let is_hovering =
+            !modal_open && !intro_blocking && ctx.input(|i| !i.raw.hovered_files.is_empty());
+
         egui::CentralPanel::default()
             .frame(Frame::default().fill(p.bg).inner_margin(Margin::same(16.0_f32)))
             .show(ctx, |ui| {
-                ui.add_enabled_ui(!modal_open, |ui| {
+                ui.add_enabled_ui(!modal_open && !intro_blocking, |ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(10.0_f32, 9.0_f32);
                     self.render_top_bar(ui, ctx, p);
                     ui.add_space(2.0_f32);
@@ -2815,9 +3835,56 @@ impl eframe::App for ArchiverApp {
         self.render_archive_confirm_modal(ctx, p);
         self.render_password_modal(ctx, p);
         self.render_compress_password_modal(ctx, p);
+        self.render_archive_preview_modal(ctx, p);
         self.render_delete_confirm_modal(ctx, p);
         self.render_verify_result_modal(ctx, p);
+        self.render_first_run_anim(ctx, p);
     }
+}
+
+fn sync_preview_dir_selection(entries: &mut [PreviewEntryRow]) {
+    let mut dir_indices: Vec<usize> = entries
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.info.is_dir)
+        .map(|(i, _)| i)
+        .collect();
+    dir_indices.sort_by(|&a, &b| entries[b].info.path.len().cmp(&entries[a].info.path.len()));
+
+    for dir_idx in dir_indices {
+        let prefix = format!("{}/", entries[dir_idx].info.path);
+        let mut has_child = false;
+        let mut all_selected = true;
+        for row in entries.iter() {
+            if row.info.path.starts_with(&prefix) {
+                has_child = true;
+                if !row.selected {
+                    all_selected = false;
+                    break;
+                }
+            }
+        }
+        if has_child {
+            entries[dir_idx].selected = all_selected;
+        }
+    }
+}
+
+fn ease_out_cubic(x: f32) -> f32 {
+    1.0_f32 - (1.0_f32 - x).powi(3)
+}
+
+fn ease_in_out_cubic(x: f32) -> f32 {
+    if x < 0.5_f32 {
+        4.0_f32 * x * x * x
+    } else {
+        1.0_f32 - (-2.0_f32 * x + 2.0_f32).powi(3) / 2.0_f32
+    }
+}
+
+fn color_with_alpha(c: Color32, alpha: f32) -> Color32 {
+    let a = ((c.a() as f32) * alpha.clamp(0.0_f32, 1.0_f32)).round() as u8;
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
 fn modal_fixed_width(ctx: &egui::Context, desired: f32) -> f32 {

@@ -91,6 +91,13 @@ pub(crate) fn parse_release_notes(body: &str) -> Vec<String> {
             continue;
         }
 
+        if out.is_empty()
+            && (normalized_lower.starts_with("что нового")
+                || normalized_lower == "список изменений")
+        {
+            continue;
+        }
+
         if let Some(rest) = trimmed
             .strip_prefix("- ")
             .or_else(|| trimmed.strip_prefix("* "))
@@ -241,7 +248,6 @@ mod tests {
         assert_eq!(
             notes,
             vec![
-                "Что нового в v0.9.0",
                 "• Поддержка RAR4 / RAR5 и многотомников .part1.rar",
                 "• Перенос файла конфигурации наверх экрана Настройки",
             ]

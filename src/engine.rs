@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 use std::num::NonZeroU64;
@@ -666,6 +666,161 @@ fn is_safe_relative_entry_path(name: &str) -> bool {
     true
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct ExtractOptions {
+    pub(crate) strip_duplicate_root: bool,
+    pub(crate) selected_paths: Option<HashSet<String>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ArchiveEntryInfo {
+    pub(crate) path: String,
+    pub(crate) is_dir: bool,
+    pub(crate) unpacked_size: u64,
+    pub(crate) compressed_size: Option<u64>,
+    pub(crate) encrypted: bool,
+}
+
+fn normalized_entry_segments(raw_name: &str) -> Option<Vec<String>> {
+    if !is_safe_relative_entry_path(raw_name) {
+        return None;
+    }
+    let mut segs = Vec::new();
+    for part in raw_name.split(['/', '\\']) {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." || part.contains(':') {
+            return None;
+        }
+        segs.push(part.to_string());
+    }
+    Some(segs)
+}
+
+fn join_normalized_path(segs: &[String]) -> String {
+    segs.join("/")
+}
+
+fn segments_to_rel_path(segs: &[String]) -> PathBuf {
+    let mut out = PathBuf::new();
+    for seg in segs {
+        out.push(seg);
+    }
+    out
+}
+
+pub(crate) fn detect_single_root_folder<'a, I>(entries: I) -> Option<String>
+where
+    I: IntoIterator<Item = (&'a str, bool)>,
+{
+    let mut root: Option<String> = None;
+    let mut has_any = false;
+    for (name, is_dir) in entries {
+        let Some(segs) = normalized_entry_segments(name) else {
+            continue;
+        };
+        if segs.is_empty() {
+            continue;
+        }
+        has_any = true;
+        if segs.len() == 1 && !is_dir {
+            return None;
+        }
+        let first = &segs[0];
+        match &root {
+            None => root = Some(first.clone()),
+            Some(existing) if !existing.eq_ignore_ascii_case(first) && existing.to_lowercase() != first.to_lowercase() => {
+                return None;
+            }
+            Some(_) => {}
+        }
+    }
+    if has_any {
+        root
+    } else {
+        None
+    }
+}
+
+fn is_entry_selected(segs: &[String], selected_paths: &HashSet<String>) -> bool {
+    let mut prefix = String::new();
+    for (idx, seg) in segs.iter().enumerate() {
+        if idx > 0 {
+            prefix.push('/');
+        }
+        prefix.push_str(seg);
+        if selected_paths.contains(&prefix) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Возвращает:
+/// - `None` — запись небезопасна или отфильтрована выборочной распаковкой;
+/// - `Some(None)` — это сама схлопываемая корневая папка (создавать подкаталог не нужно);
+/// - `Some(Some(subpath))` — относительный путь для распаковки внутри `extract_dir`.
+fn resolve_extract_subpath(
+    raw_name: &str,
+    is_dir: bool,
+    strip_root: Option<&str>,
+    selected_paths: Option<&HashSet<String>>,
+) -> Option<Option<PathBuf>> {
+    let segs = normalized_entry_segments(raw_name)?;
+    if segs.is_empty() {
+        return Some(None);
+    }
+    if let Some(sel) = selected_paths {
+        if !is_entry_selected(&segs, sel) {
+            return None;
+        }
+    }
+    if let Some(root) = strip_root {
+        let same_root = segs[0].eq_ignore_ascii_case(root)
+            || segs[0].to_lowercase() == root.to_lowercase();
+        if same_root {
+            let rest = &segs[1..];
+            if rest.is_empty() {
+                return Some(None);
+            }
+            return Some(Some(segments_to_rel_path(rest)));
+        }
+    }
+    let rel = segments_to_rel_path(&segs);
+    if !is_dir && rel.as_os_str().is_empty() {
+        return None;
+    }
+    Some(Some(rel))
+}
+
+fn ensure_safe_dir_inside_root(root: &Path, rel_dir: &Path) -> Result<(), String> {
+    let mut cur = root.to_path_buf();
+    for comp in rel_dir.components() {
+        match comp {
+            Component::Normal(part) => {
+                cur.push(part);
+                if let Ok(meta) = fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        return Err(format!("Отклонена символическая ссылка на пути: {}", cur.display()));
+                    }
+                    if !meta.is_dir() {
+                        fs::remove_file(&cur).map_err(|e| e.to_string())?;
+                        fs::create_dir(&cur).map_err(|e| e.to_string())?;
+                    }
+                } else {
+                    fs::create_dir(&cur).map_err(|e| e.to_string())?;
+                }
+            }
+            Component::CurDir => {}
+            _ => {
+                return Err("Некорректный относительный путь внутри архива.".to_string());
+            }
+        }
+    }
+    Ok(())
+}
+
 struct ProgressTracker {
     bytes_done: AtomicU64,
     total_bytes: u64,
@@ -1217,6 +1372,7 @@ pub(crate) fn run_extract(
     format: ArchiveFormat,
     password: Option<&str>,
     delete_source_after_extract: bool,
+    options: ExtractOptions,
     threads: usize,
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMessage>,
@@ -1225,10 +1381,19 @@ pub(crate) fn run_extract(
     let pool = build_thread_pool(threads)?;
 
     let res = match format {
-        ArchiveFormat::Zip => {
-            extract_zip_parallel(volumes, extract_dir, password, &pool, cancel, tx, ctx)
+        ArchiveFormat::Zip => extract_zip_parallel(
+            volumes,
+            extract_dir,
+            password,
+            &options,
+            &pool,
+            cancel,
+            tx,
+            ctx,
+        ),
+        ArchiveFormat::SevenZ => {
+            extract_7z(volumes, extract_dir, password, &options, cancel, tx, ctx)
         }
-        ArchiveFormat::SevenZ => extract_7z(volumes, extract_dir, password, cancel, tx, ctx),
         ArchiveFormat::TarZst
         | ArchiveFormat::TarXz
         | ArchiveFormat::TarBr
@@ -1236,14 +1401,19 @@ pub(crate) fn run_extract(
         | ArchiveFormat::TarLz4
         | ArchiveFormat::Tar
         | ArchiveFormat::TarBz2 => {
-            extract_tar_stream(volumes, extract_dir, format, cancel, tx, ctx)
+            extract_tar_stream(volumes, extract_dir, format, &options, cancel, tx, ctx)
         }
-        ArchiveFormat::Rar => extract_rar(volumes, extract_dir, password, cancel, tx, ctx),
+        ArchiveFormat::Rar => {
+            extract_rar(volumes, extract_dir, password, &options, cancel, tx, ctx)
+        }
     };
 
     match res {
         Ok(()) => {
             let mut summary = format!("Распаковано в {}", extract_dir.display());
+            if options.selected_paths.is_some() {
+                summary.push_str(" • выборочно");
+            }
             if delete_source_after_extract {
                 let mut deleted = 0usize;
                 let mut failed = 0usize;
@@ -1281,6 +1451,34 @@ pub(crate) fn run_extract(
         )),
         Err(err) => Err(err),
     }
+}
+
+pub(crate) fn list_archive_contents(
+    volumes: &[PathBuf],
+    format: ArchiveFormat,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Vec<ArchiveEntryInfo>, String> {
+    let mut entries = match format {
+        ArchiveFormat::Zip => list_zip_contents(volumes, cancel)?,
+        ArchiveFormat::SevenZ => list_7z_contents(volumes, password, cancel)?,
+        ArchiveFormat::Rar => list_rar_contents(volumes, password, cancel)?,
+        ArchiveFormat::TarZst
+        | ArchiveFormat::TarXz
+        | ArchiveFormat::TarBr
+        | ArchiveFormat::TarGz
+        | ArchiveFormat::TarLz4
+        | ArchiveFormat::Tar
+        | ArchiveFormat::TarBz2 => list_tar_stream_contents(volumes, format, cancel)?,
+    };
+
+    entries.sort_by(|a, b| {
+        a.path
+            .to_lowercase()
+            .cmp(&b.path.to_lowercase())
+            .then_with(|| b.is_dir.cmp(&a.is_dir))
+    });
+    Ok(entries)
 }
 
 pub(crate) fn run_verify(
@@ -1894,42 +2092,104 @@ fn precheck_zip_password(
     Ok(())
 }
 
+fn list_zip_contents(
+    volumes: &[PathBuf],
+    cancel: &AtomicBool,
+) -> Result<Vec<ArchiveEntryInfo>, String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+    let mut entries = Vec::with_capacity(archive.len());
+    for i in 0..archive.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let entry = archive.by_index_raw(i).map_err(|e| e.to_string())?;
+        let Some(segs) = normalized_entry_segments(entry.name()) else {
+            continue;
+        };
+        if segs.is_empty() {
+            continue;
+        }
+        entries.push(ArchiveEntryInfo {
+            path: join_normalized_path(&segs),
+            is_dir: entry.is_dir(),
+            unpacked_size: entry.size(),
+            compressed_size: (!entry.is_dir()).then_some(entry.compressed_size()),
+            encrypted: !entry.is_dir() && entry.encrypted(),
+        });
+    }
+    Ok(entries)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_zip_parallel(
     volumes: &[PathBuf],
     extract_dir: &Path,
     password: Option<&str>,
+    options: &ExtractOptions,
     pool: &rayon::ThreadPool,
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMessage>,
     ctx: egui::Context,
 ) -> Result<(), String> {
     let mut dirs_to_create: Vec<PathBuf> = Vec::new();
-    let mut file_indices: Vec<(usize, bool)> = Vec::new();
+    let mut file_indices: Vec<(usize, bool, PathBuf)> = Vec::new();
     let mut encrypted_files: Vec<(usize, u64)> = Vec::new();
     let mut total_bytes: u64 = 0;
 
     {
         let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
         let mut archive = zip::ZipArchive::new(reader).map_err(|e| e.to_string())?;
+
+        let mut raw_meta: Vec<(usize, String, bool, bool, u64)> = Vec::with_capacity(archive.len());
         for i in 0..archive.len() {
             let entry = archive.by_index_raw(i).map_err(|e| e.to_string())?;
-            let Some(enclosed) = entry.enclosed_name() else {
+            if entry.enclosed_name().is_none() {
+                continue;
+            }
+            raw_meta.push((
+                i,
+                entry.name().to_string(),
+                entry.is_dir(),
+                entry.encrypted(),
+                entry.size(),
+            ));
+        }
+
+        let strip_root = if options.strip_duplicate_root {
+            detect_single_root_folder(
+                raw_meta
+                    .iter()
+                    .map(|(_, name, is_dir, _, _)| (name.as_str(), *is_dir)),
+            )
+        } else {
+            None
+        };
+
+        for (i, raw_name, is_dir, is_enc, sz) in raw_meta {
+            let Some(subpath_opt) = resolve_extract_subpath(
+                &raw_name,
+                is_dir,
+                strip_root.as_deref(),
+                options.selected_paths.as_ref(),
+            ) else {
                 continue;
             };
-            let out_path = extract_dir.join(enclosed);
-            if entry.is_dir() {
+            let Some(subpath) = subpath_opt else {
+                continue;
+            };
+            let out_path = extract_dir.join(&subpath);
+            if is_dir {
                 dirs_to_create.push(out_path);
             } else {
                 if let Some(parent) = out_path.parent() {
                     dirs_to_create.push(parent.to_path_buf());
                 }
-                let is_enc = entry.encrypted();
-                let sz = entry.size();
                 if is_enc {
                     encrypted_files.push((i, sz));
                 }
                 total_bytes += sz;
-                file_indices.push((i, is_enc));
+                file_indices.push((i, is_enc, subpath));
             }
         }
 
@@ -1953,32 +2213,29 @@ fn extract_zip_parallel(
                 let r = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
                 zip::ZipArchive::new(r).map_err(|e| e.to_string())
             },
-            |archive_res, &(idx, is_encrypted)| -> Result<(), String> {
+            |archive_res, (idx, is_encrypted, subpath)| -> Result<(), String> {
                 if tracker.is_cancelled() {
                     return Err(CANCELLED_MARKER.to_string());
                 }
                 let archive = archive_res.as_mut().map_err(|e| e.clone())?;
-                let mut entry = if is_encrypted {
+                let mut entry = if *is_encrypted {
                     let pw = password.ok_or_else(|| PASSWORD_REQUIRED_MARKER.to_string())?;
                     archive
-                        .by_index_decrypt(idx, pw.as_bytes())
+                        .by_index_decrypt(*idx, pw.as_bytes())
                         .map_err(|e| map_zip_open_err(e, true))?
                 } else {
                     archive
-                        .by_index(idx)
+                        .by_index(*idx)
                         .map_err(|e| map_zip_open_err(e, false))?
                 };
 
-                let Some(enclosed) = entry.enclosed_name() else {
-                    return Ok(());
-                };
                 let completed = done_files.fetch_add(1, Ordering::Relaxed) + 1;
                 tracker.set_label(format!(
                     "Распаковка ZIP ({completed}/{total_files}): {}",
                     entry.name()
                 ));
 
-                let out_path = extract_dir.join(enclosed);
+                let out_path = extract_dir.join(subpath);
                 let out_file = File::create(&out_path).map_err(|e| e.to_string())?;
                 let buf_sz = adaptive_buffer_size(entry.size());
                 let mut out_writer = BufWriter::with_capacity(buf_sz, out_file);
@@ -1987,7 +2244,7 @@ fn extract_zip_parallel(
                     if err.contains(CANCELLED_MARKER) {
                         return Err(err);
                     }
-                    if is_encrypted {
+                    if *is_encrypted {
                         return Err(BAD_PASSWORD_MARKER.to_string());
                     }
                     return Err(err);
@@ -2012,10 +2269,48 @@ fn extract_zip_parallel(
     Ok(())
 }
 
+fn list_7z_contents(
+    volumes: &[PathBuf],
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Vec<ArchiveEntryInfo>, String> {
+    let has_password = password.is_some();
+    let pw = password.map(Password::from).unwrap_or_else(Password::empty);
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let archive = match ArchiveReader::new(reader, pw) {
+        Ok(a) => a,
+        Err(e) => return Err(classify_7z_error(&e.to_string(), has_password, true)),
+    };
+
+    let meta = archive.archive();
+    let mut entries = Vec::with_capacity(meta.files.len());
+    for (idx, entry) in meta.files.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let Some(segs) = normalized_entry_segments(entry.name()) else {
+            continue;
+        };
+        if segs.is_empty() {
+            continue;
+        }
+        entries.push(ArchiveEntryInfo {
+            path: join_normalized_path(&segs),
+            is_dir: entry.is_directory,
+            unpacked_size: entry.size,
+            compressed_size: (!entry.is_directory && entry.has_stream)
+                .then_some(entry.compressed_size),
+            encrypted: !entry.is_directory && meta.is_file_encrypted(idx),
+        });
+    }
+    Ok(entries)
+}
+
 fn extract_7z(
     volumes: &[PathBuf],
     extract_dir: &Path,
     password: Option<&str>,
+    options: &ExtractOptions,
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMessage>,
     ctx: egui::Context,
@@ -2029,27 +2324,64 @@ fn extract_7z(
         Err(e) => return Err(classify_7z_error(&e.to_string(), has_password, true)),
     };
 
+    let strip_root = if options.strip_duplicate_root {
+        detect_single_root_folder(
+            archive
+                .archive()
+                .files
+                .iter()
+                .map(|e| (e.name.as_str(), e.is_directory)),
+        )
+    } else {
+        None
+    };
+
+    let total_bytes: u64 = archive
+        .archive()
+        .files
+        .iter()
+        .filter(|entry| {
+            !entry.is_directory
+                && matches!(
+                    resolve_extract_subpath(
+                        entry.name(),
+                        false,
+                        strip_root.as_deref(),
+                        options.selected_paths.as_ref(),
+                    ),
+                    Some(Some(_))
+                )
+        })
+        .map(|entry| entry.size)
+        .sum();
+
     let dir_existed_before = extract_dir.exists();
     fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
 
-    let tracker = ProgressTracker::new(0, cancel, tx, ctx);
+    let tracker = ProgressTracker::new(total_bytes, cancel, tx, ctx);
     let mut count = 0usize;
 
-    let res = archive.for_each_entries(|entry, entry_reader| {
+    let res = archive.for_each_entries_with_decision(|entry, entry_reader| {
         if tracker.is_cancelled() {
-            return Ok(false);
+            return Ok(sevenz_rust2::EntryDecision::Stop);
         }
-        if !is_safe_relative_entry_path(entry.name()) {
-            return Ok(true);
-        }
+        let Some(Some(subpath)) = resolve_extract_subpath(
+            entry.name(),
+            entry.is_directory,
+            strip_root.as_deref(),
+            options.selected_paths.as_ref(),
+        ) else {
+            return Ok(sevenz_rust2::EntryDecision::Continue);
+        };
         count += 1;
         tracker.set_label(format!(
             "Распаковка 7Z (файлов: {count}): {}",
             entry.name()
         ));
-        let dest = extract_dir.join(entry.name());
+        let dest = extract_dir.join(subpath);
         let mut pr = ProgressReader::new(entry_reader, Arc::clone(&tracker));
-        sevenz_rust2::default_entry_extract_fn(entry, &mut pr, &dest)
+        sevenz_rust2::default_entry_extract_fn(entry, &mut pr, &dest)?;
+        Ok(sevenz_rust2::EntryDecision::Continue)
     });
 
     if tracker.is_cancelled() {
@@ -2136,37 +2468,108 @@ fn open_rar_for_processing(
     .map_err(|e| classify_unrar_error(&e, has_password))
 }
 
-fn preflight_rar_unpacked_size(
+fn preflight_rar_info(
     first_volume: &Path,
     password: Option<&str>,
+    detect_single_root: bool,
+    selected_paths: Option<&HashSet<String>>,
     cancel: &AtomicBool,
-) -> Result<u64, String> {
+) -> Result<(u64, Option<String>), String> {
     let has_password = password.is_some();
     let archive = open_rar_for_listing(first_volume, password)?;
     let mut total = 0u64;
+    let mut raw_meta: Vec<(String, bool)> = Vec::new();
+
     for item in archive {
         if cancel.load(Ordering::Relaxed) {
             return Err(CANCELLED_MARKER.to_string());
         }
         match item {
             Ok(entry) => {
-                if !has_password && entry.is_encrypted() {
+                let raw_name = entry.filename.to_string_lossy().into_owned();
+                let is_dir = entry.is_directory();
+                let segs = normalized_entry_segments(&raw_name);
+                let is_selected = match (selected_paths, segs.as_ref()) {
+                    (Some(sel), Some(s)) if !s.is_empty() => is_entry_selected(s, sel),
+                    (Some(_), _) => false,
+                    (None, _) => true,
+                };
+                if !has_password && entry.is_encrypted() && is_selected {
                     return Err(PASSWORD_REQUIRED_MARKER.to_string());
                 }
-                if !entry.is_directory() {
+                if !is_dir && is_selected {
                     total = total.saturating_add(entry.unpacked_size);
+                }
+                if detect_single_root {
+                    raw_meta.push((raw_name, is_dir));
                 }
             }
             Err(e) => return Err(classify_unrar_error(&e, has_password)),
         }
     }
-    Ok(total)
+
+    let strip_root = if detect_single_root {
+        detect_single_root_folder(raw_meta.iter().map(|(name, is_dir)| (name.as_str(), *is_dir)))
+    } else {
+        None
+    };
+
+    Ok((total, strip_root))
+}
+
+fn preflight_rar_unpacked_size(
+    first_volume: &Path,
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<u64, String> {
+    preflight_rar_info(first_volume, password, false, None, cancel).map(|(total, _)| total)
+}
+
+fn list_rar_contents(
+    volumes: &[PathBuf],
+    password: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<Vec<ArchiveEntryInfo>, String> {
+    if is_raw_rar_split_volumes(volumes) {
+        return Err(RAW_RAR_SPLIT_ERROR.to_string());
+    }
+    let first = &volumes[0];
+    let has_password = password.is_some();
+    let archive = open_rar_for_listing(first, password)?;
+    let mut entries = Vec::new();
+    for item in archive {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        match item {
+            Ok(entry) => {
+                let raw_name = entry.filename.to_string_lossy().into_owned();
+                let Some(segs) = normalized_entry_segments(&raw_name) else {
+                    continue;
+                };
+                if segs.is_empty() {
+                    continue;
+                }
+                let is_dir = entry.is_directory();
+                entries.push(ArchiveEntryInfo {
+                    path: join_normalized_path(&segs),
+                    is_dir,
+                    unpacked_size: if is_dir { 0 } else { entry.unpacked_size },
+                    compressed_size: None,
+                    encrypted: !is_dir && entry.is_encrypted(),
+                });
+            }
+            Err(e) => return Err(classify_unrar_error(&e, has_password)),
+        }
+    }
+    Ok(entries)
 }
 
 fn extract_rar(
     volumes: &[PathBuf],
     extract_dir: &Path,
     password: Option<&str>,
+    options: &ExtractOptions,
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMessage>,
     ctx: egui::Context,
@@ -2178,7 +2581,13 @@ fn extract_rar(
     let has_password = password.is_some();
     let dir_existed_before = extract_dir.exists();
 
-    let total_unpacked = preflight_rar_unpacked_size(first, password, &cancel)?;
+    let (total_unpacked, strip_root) = preflight_rar_info(
+        first,
+        password,
+        options.strip_duplicate_root,
+        options.selected_paths.as_ref(),
+        &cancel,
+    )?;
 
     fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
 
@@ -2201,27 +2610,29 @@ fn extract_rar(
                 return Err(CANCELLED_MARKER.to_string());
             }
 
-            let (rel_path, rel_display, is_dir, unpacked_size) = {
+            let (rel_display, is_dir, unpacked_size) = {
                 let entry = before_file.entry();
                 (
-                    entry.filename.clone(),
                     entry.filename.to_string_lossy().into_owned(),
                     entry.is_directory(),
                     entry.unpacked_size,
                 )
             };
 
-            if !is_safe_relative_entry_path(&rel_display)
-                || (!is_dir && rel_path.as_os_str().is_empty())
-            {
+            let Some(Some(subpath)) = resolve_extract_subpath(
+                &rel_display,
+                is_dir,
+                strip_root.as_deref(),
+                options.selected_paths.as_ref(),
+            ) else {
                 archive = before_file
                     .skip()
                     .map_err(|e| classify_unrar_error(&e, has_password))?;
                 continue;
-            }
+            };
 
             if is_dir {
-                let dir_path = extract_dir.join(&rel_path);
+                let dir_path = extract_dir.join(&subpath);
                 fs::create_dir_all(&dir_path).map_err(|e| e.to_string())?;
                 archive = before_file
                     .skip()
@@ -2229,7 +2640,7 @@ fn extract_rar(
             } else {
                 count += 1;
                 tracker.set_label(format!("Распаковка RAR (файлов: {count}): {rel_display}"));
-                let dest = extract_dir.join(&rel_path);
+                let dest = extract_dir.join(&subpath);
                 if let Some(parent) = dest.parent() {
                     fs::create_dir_all(parent).map_err(|e| e.to_string())?;
                 }
@@ -2252,14 +2663,139 @@ fn extract_rar(
     Ok(())
 }
 
+fn open_tar_decoder<'a, R: Read + 'a>(
+    reader: R,
+    format: ArchiveFormat,
+) -> Result<(Box<dyn Read + 'a>, &'static str), String> {
+    match format {
+        ArchiveFormat::TarZst => {
+            let dec = zstd::stream::read::Decoder::new(reader).map_err(|e| e.to_string())?;
+            Ok((Box::new(dec), "TAR.ZST"))
+        }
+        ArchiveFormat::TarXz => Ok((Box::new(lzma_rust2::XzReader::new(reader, true)), "TAR.XZ")),
+        ArchiveFormat::TarBr => Ok((
+            Box::new(brotli::Decompressor::new(reader, 64 * 1024)),
+            "TAR.BR",
+        )),
+        ArchiveFormat::TarGz => Ok((Box::new(MultiGzDecoder::new(reader)), "TAR.GZ")),
+        ArchiveFormat::TarLz4 => Ok((
+            Box::new(lz4_flex::frame::FrameDecoder::new(reader)),
+            "TAR.LZ4",
+        )),
+        ArchiveFormat::Tar => Ok((Box::new(reader), "TAR")),
+        ArchiveFormat::TarBz2 => Ok((Box::new(bzip2::read::MultiBzDecoder::new(reader)), "TAR.BZ2")),
+        _ => Err("Неподдерживаемый потоковый формат.".to_string()),
+    }
+}
+
+fn detect_tar_single_root(
+    volumes: &[PathBuf],
+    format: ArchiveFormat,
+    cancel: &AtomicBool,
+) -> Result<Option<String>, String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let buf_sz = adaptive_buffer_size(reader.total_len());
+    let buffered = BufReader::with_capacity(buf_sz, reader);
+    let (decoder, _) = open_tar_decoder(buffered, format)?;
+    let mut archive = tar::Archive::new(decoder);
+    let mut root: Option<String> = None;
+    let mut has_any = false;
+
+    for entry_res in archive.entries().map_err(|e| e.to_string())? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let entry = entry_res.map_err(|e| e.to_string())?;
+        let is_dir = entry.header().entry_type().is_dir();
+        let raw_name = entry
+            .path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(segs) = normalized_entry_segments(&raw_name) else {
+            continue;
+        };
+        if segs.is_empty() {
+            continue;
+        }
+        has_any = true;
+        if segs.len() == 1 && !is_dir {
+            return Ok(None);
+        }
+        let first = &segs[0];
+        match &root {
+            None => root = Some(first.clone()),
+            Some(existing)
+                if !existing.eq_ignore_ascii_case(first)
+                    && existing.to_lowercase() != first.to_lowercase() =>
+            {
+                return Ok(None);
+            }
+            Some(_) => {}
+        }
+    }
+
+    Ok(if has_any { root } else { None })
+}
+
+fn list_tar_stream_contents(
+    volumes: &[PathBuf],
+    format: ArchiveFormat,
+    cancel: &AtomicBool,
+) -> Result<Vec<ArchiveEntryInfo>, String> {
+    let reader = MultiVolumeReader::open(volumes).map_err(|e| e.to_string())?;
+    let buf_sz = adaptive_buffer_size(reader.total_len());
+    let buffered = BufReader::with_capacity(buf_sz, reader);
+    let (decoder, _) = open_tar_decoder(buffered, format)?;
+    let mut archive = tar::Archive::new(decoder);
+    let mut entries = Vec::new();
+
+    for entry_res in archive.entries().map_err(|e| e.to_string())? {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let entry = entry_res.map_err(|e| e.to_string())?;
+        let is_dir = entry.header().entry_type().is_dir();
+        let size = if is_dir {
+            0
+        } else {
+            entry.header().size().unwrap_or(0)
+        };
+        let raw_name = entry
+            .path()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Some(segs) = normalized_entry_segments(&raw_name) else {
+            continue;
+        };
+        if segs.is_empty() {
+            continue;
+        }
+        entries.push(ArchiveEntryInfo {
+            path: join_normalized_path(&segs),
+            is_dir,
+            unpacked_size: size,
+            compressed_size: None,
+            encrypted: false,
+        });
+    }
+    Ok(entries)
+}
+
 fn extract_tar_stream(
     volumes: &[PathBuf],
     extract_dir: &Path,
     format: ArchiveFormat,
+    options: &ExtractOptions,
     cancel: Arc<AtomicBool>,
     tx: Sender<WorkerMessage>,
     ctx: egui::Context,
 ) -> Result<(), String> {
+    let strip_root = if options.strip_duplicate_root {
+        detect_tar_single_root(volumes, format, &cancel)?
+    } else {
+        None
+    };
+
     let dir_existed_before = extract_dir.exists();
     fs::create_dir_all(extract_dir).map_err(|e| e.to_string())?;
 
@@ -2272,35 +2808,15 @@ fn extract_tar_stream(
         let progress_reader =
             BufReader::with_capacity(buf_sz, ProgressReader::new(reader, Arc::clone(&tracker)));
 
-        match format {
-            ArchiveFormat::TarZst => {
-                let decoder = zstd::stream::read::Decoder::new(progress_reader)
-                    .map_err(|e| e.to_string())?;
-                unpack_tar_entries(decoder, extract_dir, "TAR.ZST", &tracker)
-            }
-            ArchiveFormat::TarXz => {
-                let decoder = lzma_rust2::XzReader::new(progress_reader, true);
-                unpack_tar_entries(decoder, extract_dir, "TAR.XZ", &tracker)
-            }
-            ArchiveFormat::TarBr => {
-                let decoder = brotli::Decompressor::new(progress_reader, 64 * 1024);
-                unpack_tar_entries(decoder, extract_dir, "TAR.BR", &tracker)
-            }
-            ArchiveFormat::TarGz => {
-                let decoder = MultiGzDecoder::new(progress_reader);
-                unpack_tar_entries(decoder, extract_dir, "TAR.GZ", &tracker)
-            }
-            ArchiveFormat::TarLz4 => {
-                let decoder = lz4_flex::frame::FrameDecoder::new(progress_reader);
-                unpack_tar_entries(decoder, extract_dir, "TAR.LZ4", &tracker)
-            }
-            ArchiveFormat::Tar => unpack_tar_entries(progress_reader, extract_dir, "TAR", &tracker),
-            ArchiveFormat::TarBz2 => {
-                let decoder = bzip2::read::MultiBzDecoder::new(progress_reader);
-                unpack_tar_entries(decoder, extract_dir, "TAR.BZ2", &tracker)
-            }
-            _ => Err("Неподдерживаемый потоковый формат.".to_string()),
-        }
+        let (decoder, tag) = open_tar_decoder(progress_reader, format)?;
+        unpack_tar_entries(
+            decoder,
+            extract_dir,
+            tag,
+            strip_root.as_deref(),
+            options.selected_paths.as_ref(),
+            &tracker,
+        )
     })();
 
     if res.is_err() && !dir_existed_before {
@@ -2310,14 +2826,57 @@ fn extract_tar_stream(
     res
 }
 
+fn unpack_tar_entry_to<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    extract_dir: &Path,
+    subpath: &Path,
+    is_dir: bool,
+    tracker: &Arc<ProgressTracker>,
+) -> Result<(), String> {
+    if is_dir {
+        ensure_safe_dir_inside_root(extract_dir, subpath)?;
+        return Ok(());
+    }
+    if !entry.header().entry_type().is_file() {
+        return Ok(());
+    }
+    if let Some(parent) = subpath.parent() {
+        ensure_safe_dir_inside_root(extract_dir, parent)?;
+    }
+    let dest = extract_dir.join(subpath);
+    if let Ok(meta) = fs::symlink_metadata(&dest) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("Отклонена символическая ссылка: {}", dest.display()));
+        }
+    }
+    let out_file = File::create(&dest).map_err(|e| e.to_string())?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        if tracker.is_cancelled() {
+            return Err(CANCELLED_MARKER.to_string());
+        }
+        let n = entry.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 fn unpack_tar_entries<R: Read>(
     decoder: R,
     extract_dir: &Path,
     tag: &str,
+    strip_root: Option<&str>,
+    selected_paths: Option<&HashSet<String>>,
     tracker: &Arc<ProgressTracker>,
 ) -> Result<(), String> {
     let mut archive = tar::Archive::new(decoder);
     let mut count = 0usize;
+    let needs_custom_target = strip_root.is_some() || selected_paths.is_some();
 
     for entry_res in archive.entries().map_err(|e| e.to_string())? {
         if tracker.is_cancelled() {
@@ -2328,9 +2887,21 @@ fn unpack_tar_entries<R: Read>(
             .path()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "файл".to_string());
-        count += 1;
-        tracker.set_label(format!("Распаковка {tag} (файлов: {count}): {name}"));
-        entry.unpack_in(extract_dir).map_err(|e| e.to_string())?;
+        if needs_custom_target {
+            let is_dir = entry.header().entry_type().is_dir();
+            let Some(Some(subpath)) =
+                resolve_extract_subpath(&name, is_dir, strip_root, selected_paths)
+            else {
+                continue;
+            };
+            count += 1;
+            tracker.set_label(format!("Распаковка {tag} (файлов: {count}): {name}"));
+            unpack_tar_entry_to(&mut entry, extract_dir, &subpath, is_dir, tracker)?;
+        } else {
+            count += 1;
+            tracker.set_label(format!("Распаковка {tag} (файлов: {count}): {name}"));
+            entry.unpack_in(extract_dir).map_err(|e| e.to_string())?;
+        }
     }
     Ok(())
 }
@@ -2809,6 +3380,7 @@ mod tests {
             ArchiveFormat::Zip,
             Some("WrongPass"),
             false,
+            ExtractOptions::default(),
             2,
             Arc::clone(&cancel),
             tx.clone(),
@@ -2825,6 +3397,7 @@ mod tests {
             ArchiveFormat::Zip,
             Some("ZipPass#2026"),
             false,
+            ExtractOptions::default(),
             2,
             cancel,
             tx,
@@ -2880,6 +3453,7 @@ mod tests {
             ArchiveFormat::SevenZ,
             Some("WrongPass"),
             false,
+            ExtractOptions::default(),
             2,
             Arc::clone(&cancel),
             tx.clone(),
@@ -2896,6 +3470,7 @@ mod tests {
             ArchiveFormat::SevenZ,
             Some("7zPass#2026"),
             false,
+            ExtractOptions::default(),
             2,
             cancel,
             tx,
@@ -2961,6 +3536,7 @@ mod tests {
             ArchiveFormat::Tar,
             None,
             false,
+            ExtractOptions::default(),
             2,
             cancel,
             tx,
@@ -3038,6 +3614,8 @@ mod tests {
         )
         .expect("build valid tar");
 
+        let default_opts = ExtractOptions::default();
+
         // 1. Отмена распаковки должна удалить вновь созданную папку
         let cancel_dir = tmp.path.join("out_cancelled");
         assert!(!cancel_dir.exists());
@@ -3045,6 +3623,7 @@ mod tests {
             std::slice::from_ref(&good_tar),
             &cancel_dir,
             ArchiveFormat::Tar,
+            &default_opts,
             Arc::new(AtomicBool::new(true)),
             tx.clone(),
             ctx.clone(),
@@ -3061,6 +3640,7 @@ mod tests {
             std::slice::from_ref(&corrupt_tar),
             &corrupt_dir,
             ArchiveFormat::Tar,
+            &default_opts,
             Arc::new(AtomicBool::new(false)),
             tx.clone(),
             ctx.clone(),
@@ -3076,6 +3656,7 @@ mod tests {
             &[corrupt_tar],
             &existing_dir,
             ArchiveFormat::Tar,
+            &default_opts,
             Arc::new(AtomicBool::new(false)),
             tx,
             ctx,
@@ -3244,6 +3825,7 @@ mod tests {
             std::slice::from_ref(&bad_rar),
             &extract_dir,
             None,
+            &ExtractOptions::default(),
             Arc::new(AtomicBool::new(false)),
             tx,
             egui::Context::default(),
@@ -3252,5 +3834,138 @@ mod tests {
 
         assert!(!err.is_empty());
         assert!(!extract_dir.exists());
+    }
+
+    #[test]
+    fn detect_single_root_folder_cases() {
+        assert_eq!(
+            detect_single_root_folder([
+                ("ПРОВЕРКА/", true),
+                ("ПРОВЕРКА/файл/", true),
+                ("ПРОВЕРКА/файл/doc.txt", false),
+            ]),
+            Some("ПРОВЕРКА".to_string())
+        );
+        assert_eq!(
+            detect_single_root_folder([
+                ("./zapret-1.6.1/bin/winws.exe", false),
+                ("zapret-1.6.1\\general.bat", false),
+            ]),
+            Some("zapret-1.6.1".to_string())
+        );
+        assert_eq!(
+            detect_single_root_folder([("Folder/a.txt", false), ("folder/b.txt", false)]),
+            Some("Folder".to_string())
+        );
+        assert_eq!(
+            detect_single_root_folder([("folder/", true), ("readme.txt", false)]),
+            None
+        );
+        assert_eq!(
+            detect_single_root_folder([("dir_a/1.txt", false), ("dir_b/2.txt", false)]),
+            None
+        );
+    }
+
+    #[test]
+    fn strip_duplicate_root_list_and_selective_extract_roundtrips() {
+        let tmp = TempTestDir::new("dedup_preview");
+        let root_src = tmp.path.join("zapret_pkg");
+        fs::create_dir_all(root_src.join("bin")).expect("create src sub");
+        fs::write(root_src.join("general.bat"), b"@echo off\n").expect("write bat");
+        fs::write(root_src.join("bin/winws.exe"), b"FAKE_EXE_BYTES").expect("write exe");
+
+        let (tx, _rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ctx = egui::Context::default();
+
+        for (fmt, filename) in [
+            (ArchiveFormat::Zip, "zapret.zip"),
+            (ArchiveFormat::SevenZ, "zapret.7z"),
+            (ArchiveFormat::TarZst, "zapret.tar.zst"),
+        ] {
+            let archive_path = tmp.path.join(filename);
+            let (_, final_path, _) = run_compress(
+                std::slice::from_ref(&root_src),
+                &archive_path,
+                fmt,
+                CompressionLevel::Fast,
+                None,
+                None,
+                true,
+                false,
+                2,
+                Arc::clone(&cancel),
+                tx.clone(),
+                ctx.clone(),
+            )
+            .expect("compress archive");
+
+            let entries = list_archive_contents(
+                std::slice::from_ref(&final_path),
+                fmt,
+                None,
+                &cancel,
+            )
+            .expect("list archive contents");
+            assert!(entries.iter().any(|e| e.path == "zapret_pkg/general.bat"));
+            assert!(entries.iter().any(|e| e.path == "zapret_pkg/bin/winws.exe"));
+
+            // 1. Убираем дубликат корневой папки при распаковке
+            let flat_dir = tmp.path.join(format!("out_flat_{}", fmt.short_label()));
+            run_extract(
+                std::slice::from_ref(&final_path),
+                &flat_dir,
+                fmt,
+                None,
+                false,
+                ExtractOptions {
+                    strip_duplicate_root: true,
+                    selected_paths: None,
+                },
+                2,
+                Arc::clone(&cancel),
+                tx.clone(),
+                ctx.clone(),
+            )
+            .expect("extract flat");
+
+            assert!(!flat_dir.join("zapret_pkg").exists());
+            assert_eq!(
+                fs::read(flat_dir.join("general.bat")).expect("flat bat"),
+                b"@echo off\n"
+            );
+            assert_eq!(
+                fs::read(flat_dir.join("bin/winws.exe")).expect("flat exe"),
+                b"FAKE_EXE_BYTES"
+            );
+
+            // 2. Выборочная распаковка + снятие корневой обёртки
+            let sel_dir = tmp.path.join(format!("out_sel_{}", fmt.short_label()));
+            let mut selected = HashSet::new();
+            selected.insert("zapret_pkg/bin/winws.exe".to_string());
+            run_extract(
+                &[final_path],
+                &sel_dir,
+                fmt,
+                None,
+                false,
+                ExtractOptions {
+                    strip_duplicate_root: true,
+                    selected_paths: Some(selected),
+                },
+                2,
+                Arc::clone(&cancel),
+                tx.clone(),
+                ctx.clone(),
+            )
+            .expect("selective extract");
+
+            assert!(!sel_dir.join("general.bat").exists());
+            assert_eq!(
+                fs::read(sel_dir.join("bin/winws.exe")).expect("sel exe"),
+                b"FAKE_EXE_BYTES"
+            );
+        }
     }
 }
