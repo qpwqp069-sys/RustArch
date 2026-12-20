@@ -34,8 +34,11 @@ if errorlevel 1 (
 
 if not exist "dist" mkdir dist
 
+set "PORTABLE_FILE=dist\RustArch_Portable_v!VER!.exe"
+set "SETUP_FILE=dist\RustArch_Setup_v!VER!.exe"
+
 echo [2/3] Копирование Portable-версии...
-copy /Y "target\release\rust_archiver.exe" "dist\RustArch_Portable_v!VER!.exe" >nul
+copy /Y "target\release\rust_archiver.exe" "!PORTABLE_FILE!" >nul
 if errorlevel 1 (
     echo [ОШИБКА] Не удалось скопировать Portable-файл.
     pause
@@ -54,19 +57,35 @@ if not defined ISCC (
 )
 
 if not defined ISCC (
-    echo [ПРЕДУПРЕЖДЕНИЕ] ISCC.exe не найден. Portable готов, а installer.iss скомпилируй вручную через Ctrl+F9.
-) else (
-    "!ISCC!" /Q /DMyAppVersion=!VER! "installer.iss"
-    if errorlevel 1 (
-        echo [ОШИБКА] Inno Setup не смог собрать installer.iss.
-        pause
-        exit /b 1
-    )
+    echo.
+    echo ========================================
+    echo [ОШИБКА] Полный релиз не собран: ISCC.exe ^(Inno Setup 6^) не найден.
+    echo Собрана только Portable-версия:
+    echo   !PORTABLE_FILE!
+    echo Установи Inno Setup 6 или скомпилируй installer.iss вручную через Ctrl+F9.
+    echo ========================================
+    pause
+    exit /b 1
+)
+
+"!ISCC!" /Q /DMyAppVersion=!VER! "installer.iss"
+if errorlevel 1 (
+    echo [ОШИБКА] Inno Setup не смог собрать installer.iss.
+    echo Собрана только Portable-версия: !PORTABLE_FILE!
+    pause
+    exit /b 1
+)
+
+if not exist "!SETUP_FILE!" (
+    echo [ОШИБКА] Ожидаемый файл установщика не найден: !SETUP_FILE!
+    pause
+    exit /b 1
 )
 
 echo.
 echo ========================================
-echo Готово! Файлы релиза лежат в папке dist\:
-dir /B "dist\*v!VER!*.exe"
+echo Полный релиз готов. Созданные файлы:
+echo   !PORTABLE_FILE!
+echo   !SETUP_FILE!
 echo ========================================
 pause

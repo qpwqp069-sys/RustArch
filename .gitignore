@@ -2,3 +2,4 @@
 /dist
 *.rustarch_tmp
 AGENTS.md
+RUSTARCH_CONTEXT.md

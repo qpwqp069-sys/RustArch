@@ -2256,11 +2256,7 @@ fn extract_zip_parallel(
     });
 
     if let Err(err) = extract_res {
-        if (err.contains(BAD_PASSWORD_MARKER)
-            || err.contains(PASSWORD_REQUIRED_MARKER)
-            || err.contains(CANCELLED_MARKER))
-            && !dir_existed_before
-        {
+        if !dir_existed_before {
             let _ = fs::remove_dir_all(extract_dir);
         }
         return Err(err);
@@ -2395,10 +2391,7 @@ fn extract_7z(
         Ok(()) => Ok(()),
         Err(e) => {
             let classified = classify_7z_error(&e.to_string(), has_password, false);
-            if (classified.contains(BAD_PASSWORD_MARKER)
-                || classified.contains(PASSWORD_REQUIRED_MARKER))
-                && !dir_existed_before
-            {
+            if !dir_existed_before {
                 let _ = fs::remove_dir_all(extract_dir);
             }
             Err(classified)
@@ -3265,7 +3258,7 @@ pub(crate) fn sanitize_name(name: &str) -> String {
 }
 
 pub(crate) fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["Б", "КБ", "МБ", "ГБ", "ТБ"];
+    const UNITS: [&str; 5] = ["Б", "КиБ", "МиБ", "ГиБ", "ТиБ"];
     let mut size = bytes as f64;
     let mut unit_idx = 0;
     while size >= 1024.0 && unit_idx < UNITS.len() - 1 {

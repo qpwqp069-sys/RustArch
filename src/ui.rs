@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -134,6 +134,7 @@ struct ArchivePreviewState {
     total_unpacked: u64,
     total_files: usize,
     total_dirs: usize,
+    selection_tree: PreviewSelectionTree,
     cancel_flag: Arc<AtomicBool>,
     rx: Option<Receiver<Result<Vec<ArchiveEntryInfo>, String>>>,
 }
@@ -437,19 +438,14 @@ impl ArchiverApp {
     }
 
     fn split_limit_bytes(&self) -> Option<u64> {
-        const MB: u64 = 1024 * 1024;
+        const MB_DECIMAL: u64 = 1_000_000;
         match self.split_preset {
             SplitPreset::None => None,
-            SplitPreset::Discord19 => Some(19 * MB),
-            SplitPreset::Mb50 => Some(50 * MB),
-            SplitPreset::Mb100 => Some(100 * MB),
-            SplitPreset::Custom => self
-                .custom_split_input
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|&mb| mb > 0)
-                .map(|mb| mb.saturating_mul(MB)),
+            SplitPreset::Discord19 => Some(19 * MB_DECIMAL),
+            SplitPreset::Mb50 => Some(50 * MB_DECIMAL),
+            SplitPreset::Mb100 => Some(100 * MB_DECIMAL),
+            SplitPreset::Custom => parse_custom_split_mb(&self.custom_split_input)
+                .map(|mb| mb.saturating_mul(MB_DECIMAL)),
         }
     }
 
@@ -459,13 +455,9 @@ impl ArchiverApp {
             SplitPreset::Discord19 => Some("19 МБ".to_string()),
             SplitPreset::Mb50 => Some("50 МБ".to_string()),
             SplitPreset::Mb100 => Some("100 МБ".to_string()),
-            SplitPreset::Custom => self
-                .custom_split_input
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .filter(|&mb| mb > 0)
-                .map(|mb| format!("{mb} МБ")),
+            SplitPreset::Custom => {
+                parse_custom_split_mb(&self.custom_split_input).map(|mb| format!("{mb} МБ"))
+            }
         }
     }
 
@@ -582,6 +574,7 @@ impl ArchiverApp {
             total_unpacked: 0,
             total_files: 0,
             total_dirs: 0,
+            selection_tree: PreviewSelectionTree::default(),
             cancel_flag,
             rx: Some(rx),
         });
@@ -629,6 +622,7 @@ impl ArchiverApp {
                 state.total_unpacked = total_unpacked;
                 state.total_files = total_files;
                 state.total_dirs = total_dirs;
+                state.selection_tree = PreviewSelectionTree::build(&rows);
                 state.entries = rows;
             }
             Err(err) if err.contains(CANCELLED_MARKER) => {}
@@ -963,7 +957,7 @@ impl ArchiverApp {
                 self.is_error = true;
                 self.last_task_succeeded = false;
                 self.active_password = None;
-                self.status_text = "Укажи размер части больше 0 МБ для Split Archive.".to_string();
+                self.status_text = "Укажи целое число МБ больше 0 для Split Archive.".to_string();
                 return;
             }
             if self.compress_with_password
@@ -1583,7 +1577,7 @@ impl ArchiverApp {
                     });
                     ui.label(
                         RichText::new(
-                            "Удобно, если хочешь сжимать тяжёлый архив в фоне и спокойно сидеть в браузере или игре без подвисаний.",
+                            "Удобно, если хочешь сжимать тяжёлый архив в фоне и спокойно сидеть в браузере или игре без подвисаний. Лимит действует для многопоточных режимов (.7z, .tar.zst, .tar.xz, .tar.gz и файлы ≤ 32 МиБ в .zip без пароля).",
                         )
                         .size(11.5_f32)
                         .color(p.text_muted),
@@ -1964,7 +1958,7 @@ impl ArchiverApp {
                     ui.add_space(4.0_f32);
                     ui.label(
                         RichText::new(
-                            "Сжатие: .zip • .7z • .tar.zst • .tar.xz • .tar.br • .tar.gz • .tar.lz4  |  + пароли (.zip/.7z), .tar.bz2 и части .001",
+                            "Сжатие: .zip • .7z • .tar.zst • .tar.xz • .tar.br • .tar.gz • .tar.lz4 • .tar  |  + .tar.bz2, .rar (.part1.rar), .001 и пароли",
                         )
                         .size(12.0_f32)
                         .color(p.text_muted),
@@ -2275,18 +2269,26 @@ impl ArchiverApp {
                                     .desired_width(58.0_f32),
                             );
                             if resp.changed() {
-                                self.custom_split_input.retain(|c| c.is_ascii_digit());
-                                if let Ok(val) = self.custom_split_input.parse::<u64>() {
-                                    if val > 0 {
-                                        self.config.custom_split_mb = val;
-                                        save_config(&self.config);
-                                    }
+                                if let Some(val) = parse_custom_split_mb(&self.custom_split_input) {
+                                    self.config.custom_split_mb = val;
+                                    save_config(&self.config);
                                 }
                             }
                             ui.label(RichText::new("МБ").color(p.text_muted));
                         }
                     });
                 });
+
+                if self.split_preset == SplitPreset::Custom
+                    && !self.custom_split_input.trim().is_empty()
+                    && parse_custom_split_mb(&self.custom_split_input).is_none()
+                {
+                    ui.label(
+                        RichText::new("Введи целое число МБ больше 0 (без точек, запятых и пробелов).")
+                            .size(11.5_f32)
+                            .color(p.error),
+                    );
+                }
             }
 
             if self.mode == AppMode::Verify {
@@ -2493,7 +2495,7 @@ impl ArchiverApp {
                     None => String::new(),
                 };
                 format!(
-                    "{:.0}%  •  {} / {}  •  {:.1} МБ/с{}",
+                    "{:.0}%  •  {} / {}  •  {:.1} МиБ/с{}",
                     pct,
                     format_bytes(self.bytes_done),
                     format_bytes(self.total_bytes),
@@ -2502,7 +2504,7 @@ impl ArchiverApp {
                 )
             } else if self.bytes_done > 0 {
                 format!(
-                    "{}  •  {:.1} МБ/с",
+                    "{}  •  {:.1} МиБ/с",
                     format_bytes(self.bytes_done),
                     self.speed_mbps
                 )
@@ -3256,8 +3258,20 @@ impl ArchiverApp {
                                 state.search_query.clear();
                             }
 
+                            let has_filter = !state.search_query.trim().is_empty();
+                            let clear_label = if has_filter {
+                                "Снять видимые"
+                            } else {
+                                "Снять всё"
+                            };
+                            let select_label = if has_filter {
+                                "Выбрать видимые"
+                            } else {
+                                "Выбрать всё"
+                            };
+
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if ui.button("Снять всё").clicked() {
+                                if ui.button(clear_label).clicked() {
                                     let q_lower = state.search_query.trim().to_lowercase();
                                     for row in &mut state.entries {
                                         if q_lower.is_empty()
@@ -3266,9 +3280,9 @@ impl ArchiverApp {
                                             row.selected = false;
                                         }
                                     }
-                                    sync_preview_dir_selection(&mut state.entries);
+                                    state.selection_tree.recompute_all(&mut state.entries);
                                 }
-                                if ui.button("Выбрать всё").clicked() {
+                                if ui.button(select_label).clicked() {
                                     let q_lower = state.search_query.trim().to_lowercase();
                                     for row in &mut state.entries {
                                         if q_lower.is_empty()
@@ -3277,23 +3291,41 @@ impl ArchiverApp {
                                             row.selected = true;
                                         }
                                     }
-                                    if !q_lower.is_empty() {
-                                        sync_preview_dir_selection(&mut state.entries);
-                                    }
+                                    state.selection_tree.recompute_all(&mut state.entries);
                                 }
                             });
                         });
 
                         let q_lower = state.search_query.trim().to_lowercase();
-                        let filtered_indices: Vec<usize> = state
-                            .entries
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, row)| {
-                                q_lower.is_empty() || row.info.path.to_lowercase().contains(&q_lower)
-                            })
-                            .map(|(i, _)| i)
-                            .collect();
+                        let has_filter = !q_lower.is_empty();
+                        let mut filtered_indices = Vec::new();
+                        let mut hidden_selected_rows = 0usize;
+                        for (i, row) in state.entries.iter().enumerate() {
+                            let visible = !has_filter
+                                || row.info.path.to_lowercase().contains(&q_lower);
+                            if visible {
+                                filtered_indices.push(i);
+                            } else if row.selected {
+                                hidden_selected_rows += 1;
+                            }
+                        }
+
+                        if has_filter {
+                            let filter_info = format!(
+                                "Видимых: {}  •  Выбрано вне фильтра: {}",
+                                filtered_indices.len(),
+                                hidden_selected_rows
+                            );
+                            ui.label(
+                                RichText::new(filter_info).size(11.5_f32).color(
+                                    if hidden_selected_rows > 0 {
+                                        p.accent
+                                    } else {
+                                        p.text_muted
+                                    },
+                                ),
+                            );
+                        }
 
                         let mut toggled: Option<(usize, bool)> = None;
                         let row_h = 22.0_f32;
@@ -3392,15 +3424,9 @@ impl ArchiverApp {
                             });
 
                         if let Some((changed_idx, new_val)) = toggled {
-                            if state.entries[changed_idx].info.is_dir {
-                                let prefix = format!("{}/", state.entries[changed_idx].info.path);
-                                for row in &mut state.entries {
-                                    if row.info.path.starts_with(&prefix) {
-                                        row.selected = new_val;
-                                    }
-                                }
-                            }
-                            sync_preview_dir_selection(&mut state.entries);
+                            state
+                                .selection_tree
+                                .apply_toggle(&mut state.entries, changed_idx, new_val);
                         }
                     }
 
@@ -3842,31 +3868,217 @@ impl eframe::App for ArchiverApp {
     }
 }
 
-fn sync_preview_dir_selection(entries: &mut [PreviewEntryRow]) {
-    let mut dir_indices: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.info.is_dir)
-        .map(|(i, _)| i)
-        .collect();
-    dir_indices.sort_by(|&a, &b| entries[b].info.path.len().cmp(&entries[a].info.path.len()));
+fn parse_custom_split_mb(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    trimmed.parse::<u64>().ok().filter(|&mb| mb > 0)
+}
 
-    for dir_idx in dir_indices {
-        let prefix = format!("{}/", entries[dir_idx].info.path);
-        let mut has_child = false;
-        let mut all_selected = true;
-        for row in entries.iter() {
-            if row.info.path.starts_with(&prefix) {
-                has_child = true;
-                if !row.selected {
-                    all_selected = false;
-                    break;
-                }
+#[derive(Default)]
+struct PreviewSelectionTree {
+    parent_dir: Vec<Option<usize>>,
+    children: Vec<Vec<usize>>,
+    selected_children: Vec<usize>,
+    node_counted: Vec<bool>,
+    dir_order_bottom_up: Vec<usize>,
+}
+
+impl PreviewSelectionTree {
+    fn build(entries: &[PreviewEntryRow]) -> Self {
+        let len = entries.len();
+        let mut dir_index_map: HashMap<&str, usize> = HashMap::new();
+        let mut dir_order_bottom_up = Vec::new();
+        for (idx, row) in entries.iter().enumerate() {
+            if row.info.is_dir {
+                dir_index_map
+                    .entry(row.info.path.as_str())
+                    .or_insert(idx);
+                dir_order_bottom_up.push(idx);
             }
         }
-        if has_child {
-            entries[dir_idx].selected = all_selected;
+        dir_order_bottom_up
+            .sort_by(|&a, &b| entries[b].info.path.len().cmp(&entries[a].info.path.len()));
+
+        let mut parent_dir = vec![None; len];
+        let mut children = vec![Vec::new(); len];
+        let mut selected_children = vec![0usize; len];
+        let mut node_counted = Vec::with_capacity(len);
+
+        for (idx, row) in entries.iter().enumerate() {
+            node_counted.push(row.selected);
+            let mut cursor = row.info.path.as_str();
+            while let Some((parent_path, _)) = cursor.rsplit_once('/') {
+                if let Some(&p_idx) = dir_index_map.get(parent_path) {
+                    if p_idx != idx {
+                        parent_dir[idx] = Some(p_idx);
+                        children[p_idx].push(idx);
+                        if row.selected {
+                            selected_children[p_idx] += 1;
+                        }
+                        break;
+                    }
+                }
+                cursor = parent_path;
+            }
         }
+
+        Self {
+            parent_dir,
+            children,
+            selected_children,
+            node_counted,
+            dir_order_bottom_up,
+        }
+    }
+
+    fn apply_toggle(&mut self, entries: &mut [PreviewEntryRow], root_idx: usize, new_val: bool) {
+        if root_idx >= entries.len() {
+            return;
+        }
+        if entries[root_idx].info.is_dir {
+            let mut stack = vec![root_idx];
+            while let Some(cur) = stack.pop() {
+                entries[cur].selected = new_val;
+                if entries[cur].info.is_dir {
+                    self.selected_children[cur] = if new_val {
+                        self.children[cur].len()
+                    } else {
+                        0
+                    };
+                    for &child in &self.children[cur] {
+                        self.node_counted[child] = new_val;
+                        stack.push(child);
+                    }
+                }
+            }
+        } else {
+            entries[root_idx].selected = new_val;
+        }
+        self.propagate_up(entries, root_idx, new_val);
+    }
+
+    fn propagate_up(&mut self, entries: &mut [PreviewEntryRow], mut cur: usize, mut new_val: bool) {
+        while self.node_counted[cur] != new_val {
+            self.node_counted[cur] = new_val;
+            let Some(parent) = self.parent_dir[cur] else {
+                break;
+            };
+            if new_val {
+                self.selected_children[parent] =
+                    self.selected_children[parent].saturating_add(1);
+            } else {
+                self.selected_children[parent] =
+                    self.selected_children[parent].saturating_sub(1);
+            }
+            let parent_new_val = self.selected_children[parent] == self.children[parent].len();
+            entries[parent].selected = parent_new_val;
+            cur = parent;
+            new_val = parent_new_val;
+        }
+    }
+
+    fn recompute_all(&mut self, entries: &mut [PreviewEntryRow]) {
+        for &dir_idx in &self.dir_order_bottom_up {
+            let mut count = 0usize;
+            for &child in &self.children[dir_idx] {
+                if entries[child].selected {
+                    count += 1;
+                }
+            }
+            self.selected_children[dir_idx] = count;
+            if !self.children[dir_idx].is_empty() {
+                entries[dir_idx].selected = count == self.children[dir_idx].len();
+            }
+        }
+        for (idx, row) in entries.iter().enumerate() {
+            self.node_counted[idx] = row.selected;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(path: &str, is_dir: bool) -> PreviewEntryRow {
+        PreviewEntryRow {
+            info: ArchiveEntryInfo {
+                path: path.to_string(),
+                is_dir,
+                unpacked_size: 10,
+                compressed_size: None,
+                encrypted: false,
+            },
+            selected: true,
+        }
+    }
+
+    #[test]
+    fn parse_custom_split_mb_rejects_fractions_and_invalid_input() {
+        assert_eq!(parse_custom_split_mb("19"), Some(19));
+        assert_eq!(parse_custom_split_mb("  250 "), Some(250));
+        assert_eq!(parse_custom_split_mb("0"), None);
+        assert_eq!(parse_custom_split_mb(""), None);
+        assert_eq!(parse_custom_split_mb("1.5"), None);
+        assert_eq!(parse_custom_split_mb("1,5"), None);
+        assert_eq!(parse_custom_split_mb("10 МБ"), None);
+        assert_eq!(parse_custom_split_mb("-5"), None);
+    }
+
+    #[test]
+    fn preview_selection_tree_handles_nested_and_missing_intermediate_dirs() {
+        let mut entries = vec![
+            row("root", true),
+            row("root/sub", true),
+            row("root/sub/a.txt", false),
+            row("root/sub/b.jpg", false),
+            row("root/missing/deep.txt", false),
+            row("root/empty", true),
+        ];
+        let mut tree = PreviewSelectionTree::build(&entries);
+
+        // Uncheck one file: parent dirs become unchecked
+        tree.apply_toggle(&mut entries, 2, false);
+        assert!(!entries[2].selected);
+        assert!(!entries[1].selected);
+        assert!(!entries[0].selected);
+        assert!(entries[3].selected);
+        assert!(entries[4].selected);
+
+        // Re-check that file: parents become checked again
+        tree.apply_toggle(&mut entries, 2, true);
+        assert!(entries[1].selected);
+        assert!(entries[0].selected);
+
+        // Uncheck missing-intermediate child: root updates directly
+        tree.apply_toggle(&mut entries, 4, false);
+        assert!(!entries[0].selected);
+
+        // Toggle root dir on: entire subtree turns on
+        tree.apply_toggle(&mut entries, 0, true);
+        assert!(entries.iter().all(|r| r.selected));
+
+        // Toggle empty dir off: root turns off, siblings stay on
+        tree.apply_toggle(&mut entries, 5, false);
+        assert!(!entries[5].selected);
+        assert!(!entries[0].selected);
+        assert!(entries[1].selected);
+
+        // Bulk filtered deselect + recompute_all stays consistent
+        entries[2].selected = false;
+        tree.recompute_all(&mut entries);
+        assert!(!entries[1].selected);
+        assert!(!entries[0].selected);
+        assert!(entries[3].selected);
+
+        // Subsequent single toggles still work accurately after recompute_all
+        tree.apply_toggle(&mut entries, 2, true);
+        assert!(entries[1].selected);
+        assert!(!entries[0].selected); // empty dir still off
+        tree.apply_toggle(&mut entries, 5, true);
+        assert!(entries[0].selected);
     }
 }
 

@@ -1,6 +1,24 @@
 #define MyAppName "RustArch"
 #ifndef MyAppVersion
-  #define MyAppVersion "1.0.0"
+  #define MyAppVersion ""
+  #define CargoTomlPath AddBackslash(SourcePath) + "Cargo.toml"
+  #define CargoTomlHandle FileOpen(CargoTomlPath)
+  #if CargoTomlHandle
+    #sub ReadCargoVersion
+      #define CargoLine Trim(FileRead(CargoTomlHandle))
+      #if MyAppVersion == "" && Copy(CargoLine, 1, 7) == "version"
+        #define EqPos Pos("=", CargoLine)
+        #if EqPos > 0 && Trim(Copy(CargoLine, 1, EqPos - 1)) == "version"
+          #define public MyAppVersion Trim(StringChange(Copy(CargoLine, EqPos + 1), '"', ''))
+        #endif
+      #endif
+    #endsub
+    #for {0; !FileEof(CargoTomlHandle); 0} ReadCargoVersion
+    #expr FileClose(CargoTomlHandle)
+  #endif
+  #if MyAppVersion == ""
+    #error "Не удалось прочитать версию из Cargo.toml. Передай /DMyAppVersion=x.y.z"
+  #endif
 #endif
 #define MyAppPublisher "RustArch"
 #define MyAppExeName "RustArch.exe"
