@@ -18,11 +18,14 @@ use crate::config::{
 };
 use crate::engine::{
     all_belong_to_same_split_archive, cleanup_compress_artifacts, compute_paths_total_size,
-    detect_single_root_folder, format_bytes, format_eta, inspect_archive_candidate,
-    list_archive_contents, parse_volume_path, resolve_unique_path, run_compress, run_extract,
-    run_verify, sanitize_name, strip_archive_ext, ArchiveEntryInfo, ExtractOptions,
+    detect_batch_archives, detect_single_root_folder, format_bytes, format_eta,
+    inspect_archive_candidate, list_archive_contents, parse_volume_path, resolve_unique_path,
+    run_compress, run_extract, run_verify, sanitize_name, strip_archive_ext, ArchiveEntryInfo,
+    ExtractOptions, InspectedArchive,
 };
-use crate::updater::{download_installer_exe, fetch_latest_release, ReleaseInfo, UpdateEvent};
+use crate::updater::{
+    download_installer_exe, fetch_latest_release, DownloadError, ReleaseInfo, UpdateEvent,
+};
 use crate::win::{open_in_explorer, win_native, win_shell};
 use crate::{
     BAD_PASSWORD_MARKER, CANCELLED_MARKER, CURRENT_VERSION, PASSWORD_REQUIRED_MARKER,
@@ -96,10 +99,55 @@ struct PreviewTarget {
     encrypted: bool,
 }
 
+#[derive(Clone)]
+struct BatchArchiveItem {
+    base_path: PathBuf,
+    volumes: Vec<PathBuf>,
+    format: ArchiveFormat,
+    encrypted: bool,
+}
+
+impl From<InspectedArchive> for BatchArchiveItem {
+    fn from(value: InspectedArchive) -> Self {
+        Self {
+            base_path: value.base_path,
+            volumes: value.volumes,
+            format: value.format,
+            encrypted: value.encrypted,
+        }
+    }
+}
+
+impl BatchArchiveItem {
+    fn display_name(&self) -> String {
+        self.base_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.base_path.display().to_string())
+    }
+}
+
+struct BatchRunState {
+    mode: AppMode,
+    items: Vec<BatchArchiveItem>,
+    current_idx: usize,
+    started_at: Instant,
+    ok_count: usize,
+    skipped: Vec<String>,
+    failed: Vec<(String, String)>,
+}
+
+#[derive(Clone)]
+struct UpdateWarningModal {
+    message: String,
+    release_url: String,
+}
+
 struct PasswordPrompt {
     archive_name: String,
     target: PasswordTarget,
     preview_target: Option<PreviewTarget>,
+    can_skip: bool,
     password: String,
     show_password: bool,
     error_message: Option<String>,
@@ -170,11 +218,15 @@ pub(crate) struct ArchiverApp {
     pending_selected_paths: Option<HashSet<String>>,
 
     pending_archive: Option<PendingArchive>,
+    pending_batch_archives: Option<Vec<BatchArchiveItem>>,
+    batch_candidates: Vec<BatchArchiveItem>,
+    active_batch: Option<BatchRunState>,
     password_prompt: Option<PasswordPrompt>,
     compress_password_prompt: Option<CompressPasswordPrompt>,
     preview_modal: Option<ArchivePreviewState>,
     confirm_delete_source_modal: bool,
     verify_result_modal: Option<VerifyReport>,
+    update_warning_modal: Option<UpdateWarningModal>,
 
     first_run_anim: Option<FirstRunIntroAnim>,
     settings_btn_rect: Option<Rect>,
@@ -185,6 +237,8 @@ pub(crate) struct ArchiverApp {
     context_menu_needs_update: bool,
     assoc_main_enabled: bool,
     assoc_7z_enabled: bool,
+    assoc_rar_enabled: bool,
+    assoc_tar_enabled: bool,
     assoc_needs_update: bool,
     shell_notice: Option<(String, bool)>,
 
@@ -195,6 +249,7 @@ pub(crate) struct ArchiverApp {
     update_downloading: bool,
     available_update: Option<ReleaseInfo>,
     update_notice: Option<(String, bool)>,
+    update_warning_url: Option<String>,
 
     // Выполнение задачи
     is_busy: bool,
@@ -222,6 +277,8 @@ impl ArchiverApp {
             context_menu_enabled && win_shell::context_menu_needs_update();
         let assoc_main_enabled = win_shell::is_assoc_main_enabled();
         let assoc_7z_enabled = win_shell::is_assoc_7z_enabled();
+        let assoc_rar_enabled = win_shell::is_assoc_rar_enabled();
+        let assoc_tar_enabled = win_shell::is_assoc_tar_enabled();
         let assoc_needs_update = win_shell::assoc_needs_update();
         let is_installed_app = win_shell::is_installed_version();
 
@@ -248,11 +305,15 @@ impl ArchiverApp {
             active_password: None,
             pending_selected_paths: None,
             pending_archive: None,
+            pending_batch_archives: None,
+            batch_candidates: Vec::new(),
+            active_batch: None,
             password_prompt: None,
             compress_password_prompt: None,
             preview_modal: None,
             confirm_delete_source_modal: false,
             verify_result_modal: None,
+            update_warning_modal: None,
             first_run_anim: if show_intro {
                 Some(FirstRunIntroAnim {
                     started_at: Instant::now(),
@@ -270,6 +331,8 @@ impl ArchiverApp {
             context_menu_needs_update,
             assoc_main_enabled,
             assoc_7z_enabled,
+            assoc_rar_enabled,
+            assoc_tar_enabled,
             assoc_needs_update,
             shell_notice: None,
             is_installed_app,
@@ -278,6 +341,7 @@ impl ArchiverApp {
             update_downloading: false,
             available_update: None,
             update_notice: None,
+            update_warning_url: None,
             is_busy: false,
             cancel_flag: None,
             progress: None,
@@ -317,6 +381,8 @@ impl ArchiverApp {
             self.context_menu_enabled && win_shell::context_menu_needs_update();
         self.assoc_main_enabled = win_shell::is_assoc_main_enabled();
         self.assoc_7z_enabled = win_shell::is_assoc_7z_enabled();
+        self.assoc_rar_enabled = win_shell::is_assoc_rar_enabled();
+        self.assoc_tar_enabled = win_shell::is_assoc_tar_enabled();
         self.assoc_needs_update = win_shell::assoc_needs_update();
     }
 
@@ -327,6 +393,7 @@ impl ArchiverApp {
         let (tx, rx) = mpsc::channel();
         self.update_rx = Some(rx);
         self.update_checking = true;
+        self.update_warning_url = None;
         if manual {
             self.update_notice = Some(("Проверка обновлений на GitHub...".to_string(), false));
         }
@@ -352,12 +419,20 @@ impl ArchiverApp {
                 let (tx, rx) = mpsc::channel();
                 self.update_rx = Some(rx);
                 self.update_downloading = true;
+                self.update_warning_url = None;
                 self.update_notice =
                     Some((format!("Скачиваю установщик {}...", info.tag), false));
                 let tag = info.tag.clone();
+                let expected_sha256 = info.setup_sha256.clone();
+                let release_url = info.html_url.clone();
                 let ctx_clone = ctx.clone();
                 thread::spawn(move || {
-                    let res = download_installer_exe(&url, &tag);
+                    let res = download_installer_exe(
+                        &url,
+                        &tag,
+                        expected_sha256.as_deref(),
+                        &release_url,
+                    );
                     let _ = tx.send(UpdateEvent::DownloadFinished(res));
                     ctx_clone.request_repaint();
                 });
@@ -409,23 +484,58 @@ impl ArchiverApp {
                         match result {
                             Ok(setup_path) => match Command::new(&setup_path).spawn() {
                                 Ok(_) => {
+                                    self.update_warning_url = None;
                                     self.update_notice = Some((
-                                        "Установщик запущен — обновление заменит текущую версию."
+                                        "SHA-256 подтверждён. Установщик запущен — обновление заменит текущую версию."
                                             .to_string(),
                                         false,
                                     ));
                                     self.status_text =
-                                        "Запущен установщик новой версии RustArch.".to_string();
+                                        "Запущен проверенный установщик новой версии RustArch."
+                                            .to_string();
                                 }
                                 Err(err) => {
                                     self.update_notice = Some((
-                                        format!("Скачано, но не удалось запустить: {err}"),
+                                        format!("Скачано и проверено, но не удалось запустить: {err}"),
                                         true,
                                     ));
                                 }
                             },
-                            Err(err) => {
+                            Err(DownloadError::Network(err)) => {
+                                self.update_warning_url = None;
                                 self.update_notice = Some((err, true));
+                            }
+                            Err(DownloadError::ChecksumMissing { release_url }) => {
+                                let short_msg = "GitHub не передал SHA-256 установщика — обновление не запущено. Скачайте последний релиз с GitHub автора:";
+                                self.update_warning_url = Some(release_url.clone());
+                                self.update_notice = Some((short_msg.to_string(), true));
+                                self.is_error = true;
+                                self.status_text =
+                                    "Обновление остановлено: не найден эталонный SHA-256."
+                                        .to_string();
+                                self.update_warning_modal = Some(UpdateWarningModal {
+                                    message: short_msg.to_string(),
+                                    release_url,
+                                });
+                            }
+                            Err(DownloadError::ChecksumMismatch {
+                                expected,
+                                actual,
+                                release_url,
+                            }) => {
+                                let short_msg = "SHA-256 установщика не совпал с оригиналом — файл удалён и не запущен. Скачайте последний релиз с GitHub автора:";
+                                self.update_warning_url = Some(release_url.clone());
+                                self.update_notice = Some((short_msg.to_string(), true));
+                                self.is_error = true;
+                                self.status_text =
+                                    "Обновление отклонено: SHA-256 установщика не совпал с оригиналом."
+                                        .to_string();
+                                self.update_warning_modal = Some(UpdateWarningModal {
+                                    message: format!(
+                                        "{short_msg}\n\nОжидался: {expected}\nПолучен: {actual}"
+                                    ),
+                                    release_url,
+                                });
                             }
                         }
                     }
@@ -475,6 +585,30 @@ impl ArchiverApp {
     }
 
     fn open_password_prompt(&mut self, error_message: Option<String>) {
+        if let Some(batch) = &self.active_batch {
+            let target = if batch.mode == AppMode::Verify {
+                PasswordTarget::Verify
+            } else {
+                PasswordTarget::Extract
+            };
+            let archive_name = batch
+                .items
+                .get(batch.current_idx)
+                .map(BatchArchiveItem::display_name)
+                .unwrap_or_else(|| "archive".to_string());
+            self.password_prompt = Some(PasswordPrompt {
+                archive_name,
+                target,
+                preview_target: None,
+                can_skip: true,
+                password: String::new(),
+                show_password: true,
+                error_message,
+                just_opened: true,
+            });
+            return;
+        }
+
         let target = if self.mode == AppMode::Verify {
             PasswordTarget::Verify
         } else {
@@ -484,6 +618,7 @@ impl ArchiverApp {
             archive_name: self.current_archive_display_name(),
             target,
             preview_target: None,
+            can_skip: false,
             password: String::new(),
             show_password: true,
             error_message,
@@ -505,6 +640,7 @@ impl ArchiverApp {
             archive_name,
             target: PasswordTarget::Preview,
             preview_target: Some(preview_target),
+            can_skip: false,
             password: String::new(),
             show_password: true,
             error_message,
@@ -757,9 +893,232 @@ impl ArchiverApp {
                 }
                 Ok(None) => {}
             }
+        } else if paths.len() >= 2 {
+            match detect_batch_archives(&paths) {
+                Ok(Some(found)) => {
+                    let items: Vec<BatchArchiveItem> =
+                        found.into_iter().map(BatchArchiveItem::from).collect();
+                    if from_drop
+                        && self.config.auto_extract_without_confirm
+                        && self.inputs.is_empty()
+                    {
+                        self.setup_batch_and_start(items, AppMode::Extract, ctx);
+                    } else {
+                        self.pending_batch_archives = Some(items);
+                    }
+                    return;
+                }
+                Err(missing_err) => {
+                    self.is_error = true;
+                    self.last_task_succeeded = false;
+                    self.status_text = format!("Ошибка: {missing_err}");
+                    return;
+                }
+                Ok(None) => {}
+            }
         }
 
         self.append_for_compress(paths, ctx);
+    }
+
+    fn refresh_batch_candidates(&mut self) {
+        if self.inputs.len() >= 2 && !all_belong_to_same_split_archive(&self.inputs) {
+            if let Ok(Some(found)) = detect_batch_archives(&self.inputs) {
+                self.batch_candidates = found.into_iter().map(BatchArchiveItem::from).collect();
+                return;
+            }
+        }
+        self.batch_candidates.clear();
+    }
+
+    fn setup_batch_and_start(
+        &mut self,
+        items: Vec<BatchArchiveItem>,
+        mode: AppMode,
+        ctx: &egui::Context,
+    ) {
+        let mut flat_inputs = Vec::new();
+        for item in &items {
+            flat_inputs.extend(item.volumes.iter().cloned());
+        }
+        self.inputs = flat_inputs;
+        self.batch_candidates = items.clone();
+        self.mode = mode;
+        self.compress_with_password = false;
+        self.active_password = None;
+        self.pending_selected_paths = None;
+        self.current_archive_encrypted = items.iter().any(|i| i.encrypted);
+        self.output_name.clear();
+        self.is_error = false;
+        self.last_task_succeeded = false;
+        self.last_result_path = None;
+        self.view = ActiveView::Main;
+        self.trigger_size_recalc(ctx);
+
+        self.active_batch = Some(BatchRunState {
+            mode,
+            items,
+            current_idx: 0,
+            started_at: Instant::now(),
+            ok_count: 0,
+            skipped: Vec::new(),
+            failed: Vec::new(),
+        });
+        self.start_next_batch_item(ctx);
+    }
+
+    fn start_next_batch_item(&mut self, ctx: &egui::Context) {
+        loop {
+            let (mode, idx, total, item) = {
+                let Some(batch) = self.active_batch.as_ref() else {
+                    return;
+                };
+                if batch.current_idx >= batch.items.len() {
+                    break;
+                }
+                (
+                    batch.mode,
+                    batch.current_idx,
+                    batch.items.len(),
+                    batch.items[batch.current_idx].clone(),
+                )
+            };
+
+            let name = item.display_name();
+            self.format = item.format;
+            self.current_archive_encrypted = item.encrypted;
+
+            if item.encrypted && self.active_password.is_none() {
+                self.is_busy = false;
+                self.is_error = false;
+                self.progress = None;
+                self.eta_secs = None;
+                self.status_text = format!(
+                    "[{}/{}] {} — архив защищён паролем. Введи пароль или нажми «Пропустить».",
+                    idx + 1,
+                    total,
+                    name
+                );
+                self.open_password_prompt(None);
+                return;
+            }
+
+            let target_opt = if mode == AppMode::Verify {
+                None
+            } else {
+                let Some(dir) = self.resolve_output_dir(item.volumes.first().map(|p| p.as_path()))
+                else {
+                    if let Some(batch) = self.active_batch.as_mut() {
+                        batch
+                            .failed
+                            .push((name, "Не удалось определить папку назначения.".to_string()));
+                        batch.current_idx += 1;
+                    }
+                    self.active_password = None;
+                    continue;
+                };
+                let raw_target = dir.join(strip_archive_ext(&item.base_path));
+                let target = if self.config.overwrite_existing {
+                    raw_target
+                } else {
+                    resolve_unique_path(&raw_target, true, false)
+                };
+                if let Some(parent) = target.parent() {
+                    if let Err(err) = fs::create_dir_all(parent) {
+                        if let Some(batch) = self.active_batch.as_mut() {
+                            batch.failed.push((
+                                name,
+                                format!("Не удалось создать папку назначения: {err}"),
+                            ));
+                            batch.current_idx += 1;
+                        }
+                        self.active_password = None;
+                        continue;
+                    }
+                }
+                Some(target)
+            };
+
+            self.spawn_archive_worker(item.base_path, item.volumes, item.format, mode, target_opt, ctx);
+            self.status_text = format!("[{}/{}] {} — подготовка...", idx + 1, total, name);
+            return;
+        }
+
+        self.finish_batch(ctx, false);
+    }
+
+    fn finish_batch(&mut self, ctx: &egui::Context, cancelled: bool) {
+        let Some(batch) = self.active_batch.take() else {
+            return;
+        };
+
+        let secs = batch.started_at.elapsed().as_secs_f64();
+        let total = batch.items.len();
+        let verb = if batch.mode == AppMode::Verify {
+            "Проверено"
+        } else {
+            "Распаковано"
+        };
+
+        let mut parts = vec![format!("{verb}: {}/{}", batch.ok_count, total)];
+        if !batch.skipped.is_empty() {
+            parts.push(format!(
+                "пропущено: {} ({})",
+                batch.skipped.len(),
+                batch.skipped.join(", ")
+            ));
+        }
+        if !batch.failed.is_empty() {
+            let err_names: Vec<String> = batch
+                .failed
+                .iter()
+                .map(|(name, err)| format!("{name}: {err}"))
+                .collect();
+            parts.push(format!(
+                "ошибок: {} ({})",
+                batch.failed.len(),
+                err_names.join("; ")
+            ));
+        }
+
+        self.is_busy = false;
+        self.progress = None;
+        self.eta_secs = None;
+        self.active_password = None;
+        self.pending_selected_paths = None;
+        self.rx = None;
+        self.cancel_flag = None;
+
+        if cancelled {
+            self.is_error = false;
+            self.last_task_succeeded = false;
+            self.status_text = format!("Пакетная операция отменена • {}", parts.join(" • "));
+        } else {
+            self.is_error = !batch.failed.is_empty();
+            self.last_task_succeeded = batch.ok_count > 0 && batch.failed.is_empty();
+            self.status_text = format!("Готово за {:.2} с • {}", secs, parts.join(" • "));
+            if self.config.notify_on_complete {
+                win_native::play_done_sound();
+                ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+        }
+
+        if batch.mode == AppMode::Extract && self.config.delete_source_after_extract {
+            self.inputs.retain(|p| p.exists());
+            self.refresh_batch_candidates();
+            if self.inputs.is_empty() {
+                self.output_name.clear();
+                self.mode = AppMode::Compress;
+                self.current_archive_encrypted = false;
+                self.compress_with_password = false;
+                if !self.format.can_compress() {
+                    self.format = self.config.default_format;
+                }
+            }
+            self.trigger_size_recalc(ctx);
+        }
     }
 
     fn setup_extract_and_start(
@@ -772,6 +1131,8 @@ impl ArchiverApp {
     ) {
         self.active_password = None;
         self.pending_selected_paths = None;
+        self.active_batch = None;
+        self.batch_candidates.clear();
         self.start_extract_task(base_path, volumes, fmt, encrypted, ctx);
     }
 
@@ -784,6 +1145,8 @@ impl ArchiverApp {
         ctx: &egui::Context,
     ) {
         self.inputs = volumes;
+        self.batch_candidates.clear();
+        self.active_batch = None;
         self.mode = AppMode::Extract;
         self.format = fmt;
         self.compress_with_password = false;
@@ -806,6 +1169,8 @@ impl ArchiverApp {
         ctx: &egui::Context,
     ) {
         self.inputs = volumes;
+        self.batch_candidates.clear();
+        self.active_batch = None;
         self.mode = AppMode::Verify;
         self.format = fmt;
         self.compress_with_password = false;
@@ -826,6 +1191,7 @@ impl ArchiverApp {
             self.compress_with_password = false;
         }
         self.mode = AppMode::Compress;
+        self.active_batch = None;
         self.current_archive_encrypted = false;
         self.active_password = None;
         self.pending_selected_paths = None;
@@ -840,6 +1206,7 @@ impl ArchiverApp {
                 self.inputs.push(p);
             }
         }
+        self.refresh_batch_candidates();
         if self.output_name.trim().is_empty() {
             self.suggest_output_name();
         }
@@ -936,6 +1303,14 @@ impl ArchiverApp {
         }
 
         if matches!(self.mode, AppMode::Extract | AppMode::Verify)
+            && self.batch_candidates.len() >= 2
+        {
+            let items = self.batch_candidates.clone();
+            self.setup_batch_and_start(items, self.mode, ctx);
+            return;
+        }
+
+        if matches!(self.mode, AppMode::Extract | AppMode::Verify)
             && self.current_archive_encrypted
             && self.active_password.is_none()
         {
@@ -999,6 +1374,24 @@ impl ArchiverApp {
             Some(target)
         };
 
+        let base_path = parse_volume_path(&self.inputs[0])
+            .map(|v| v.base_path)
+            .unwrap_or_else(|| self.inputs[0].clone());
+        let inputs = self.inputs.clone();
+        let mode = self.mode;
+        let format = self.format;
+        self.spawn_archive_worker(base_path, inputs, format, mode, target_opt, ctx);
+    }
+
+    fn spawn_archive_worker(
+        &mut self,
+        base_path: PathBuf,
+        inputs: Vec<PathBuf>,
+        format: ArchiveFormat,
+        mode: AppMode,
+        target_opt: Option<PathBuf>,
+        ctx: &egui::Context,
+    ) {
         let (tx, rx) = mpsc::channel();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.rx = Some(rx);
@@ -1011,12 +1404,11 @@ impl ArchiverApp {
         self.total_bytes = 0;
         self.speed_mbps = 0.0;
         self.eta_secs = None;
-        self.last_result_path = None;
+        if self.active_batch.is_none() {
+            self.last_result_path = None;
+        }
         self.status_text = "Подготовка...".to_string();
 
-        let inputs = self.inputs.clone();
-        let mode = self.mode;
-        let format = self.format;
         let level = self.level;
         let split_bytes = self.split_limit_bytes();
         let smart_skip = self.config.smart_skip_media_zip;
@@ -1130,13 +1522,10 @@ impl ArchiverApp {
                     match result {
                         Ok((entries_count, checked_bytes)) => {
                             let secs = started.elapsed().as_secs_f64();
-                            let base = parse_volume_path(&inputs[0])
-                                .map(|v| v.base_path)
-                                .unwrap_or_else(|| inputs[0].clone());
-                            let archive_name = base
+                            let archive_name = base_path
                                 .file_name()
                                 .map(|n| n.to_string_lossy().into_owned())
-                                .unwrap_or_else(|| base.display().to_string());
+                                .unwrap_or_else(|| base_path.display().to_string());
                             let report = VerifyReport {
                                 title: "Проверка целостности".to_string(),
                                 headline: "Архив полностью исправен — нарушений не обнаружено."
@@ -1179,11 +1568,13 @@ impl ArchiverApp {
         });
     }
 
- fn poll_worker(&mut self, ctx: &egui::Context) {
+    fn poll_worker(&mut self, ctx: &egui::Context) {
         let mut finished = false;
         let mut notify_done = false;
         let mut recalc_size = false;
         let mut prompt_password: Option<Option<String>> = None;
+        let mut batch_advance = false;
+        let mut batch_cancel = false;
         if let Some(rx) = &self.rx {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
@@ -1200,7 +1591,17 @@ impl ArchiverApp {
                         self.total_bytes = total_bytes;
                         self.speed_mbps = speed_mbps;
                         self.eta_secs = eta_secs;
-                        self.status_text = status;
+                        self.status_text = if let Some(batch) = &self.active_batch {
+                            let total = batch.items.len();
+                            let name = batch
+                                .items
+                                .get(batch.current_idx)
+                                .map(BatchArchiveItem::display_name)
+                                .unwrap_or_default();
+                            format!("[{}/{}] {} — {status}", batch.current_idx + 1, total, name)
+                        } else {
+                            status
+                        };
                     }
                     WorkerMessage::Done {
                         summary,
@@ -1208,36 +1609,45 @@ impl ArchiverApp {
                         verify_report,
                         prune_missing_inputs,
                     } => {
-                        self.is_busy = false;
-                        self.is_error = false;
-                        self.last_task_succeeded = true;
-                        self.progress = None;
-                        self.eta_secs = None;
                         self.active_password = None;
                         self.pending_selected_paths = None;
-                        self.status_text = summary;
-                        self.last_result_path = result_path;
-                        if verify_report.is_some() {
-                            self.verify_result_modal = verify_report;
-                        }
-                        if prune_missing_inputs {
-                            let prev_len = self.inputs.len();
-                            self.inputs.retain(|p| p.exists());
-                            if self.inputs.is_empty() {
-                                self.output_name.clear();
-                                self.mode = AppMode::Compress;
-                                self.current_archive_encrypted = false;
-                                self.compress_with_password = false;
-                                if !self.format.can_compress() {
-                                    self.format = self.config.default_format;
-                                }
-                                recalc_size = true;
-                            } else if self.inputs.len() != prev_len {
-                                recalc_size = true;
-                            }
-                        }
                         finished = true;
-                        notify_done = true;
+                        if let Some(batch) = self.active_batch.as_mut() {
+                            batch.ok_count += 1;
+                            if let Some(rp) = result_path {
+                                self.last_result_path = rp.parent().map(|p| p.to_path_buf()).or(Some(rp));
+                            }
+                            batch.current_idx += 1;
+                            batch_advance = true;
+                        } else {
+                            self.is_busy = false;
+                            self.is_error = false;
+                            self.last_task_succeeded = true;
+                            self.progress = None;
+                            self.eta_secs = None;
+                            self.status_text = summary;
+                            self.last_result_path = result_path;
+                            if verify_report.is_some() {
+                                self.verify_result_modal = verify_report;
+                            }
+                            if prune_missing_inputs {
+                                let prev_len = self.inputs.len();
+                                self.inputs.retain(|p| p.exists());
+                                if self.inputs.is_empty() {
+                                    self.output_name.clear();
+                                    self.mode = AppMode::Compress;
+                                    self.current_archive_encrypted = false;
+                                    self.compress_with_password = false;
+                                    if !self.format.can_compress() {
+                                        self.format = self.config.default_format;
+                                    }
+                                    recalc_size = true;
+                                } else if self.inputs.len() != prev_len {
+                                    recalc_size = true;
+                                }
+                            }
+                            notify_done = true;
+                        }
                     }
                     WorkerMessage::PasswordRequired { bad_password } => {
                         self.is_busy = false;
@@ -1263,26 +1673,41 @@ impl ArchiverApp {
                         finished = true;
                     }
                     WorkerMessage::Cancelled => {
-                        self.is_busy = false;
-                        self.is_error = false;
-                        self.last_task_succeeded = false;
-                        self.progress = None;
-                        self.eta_secs = None;
-                        self.active_password = None;
-                        self.pending_selected_paths = None;
-                        self.status_text = "Операция отменена пользователем.".to_string();
                         finished = true;
+                        if self.active_batch.is_some() {
+                            batch_cancel = true;
+                        } else {
+                            self.is_busy = false;
+                            self.is_error = false;
+                            self.last_task_succeeded = false;
+                            self.progress = None;
+                            self.eta_secs = None;
+                            self.active_password = None;
+                            self.pending_selected_paths = None;
+                            self.status_text = "Операция отменена пользователем.".to_string();
+                        }
                     }
                     WorkerMessage::Error(err) => {
-                        self.is_busy = false;
-                        self.is_error = true;
-                        self.last_task_succeeded = false;
-                        self.progress = None;
-                        self.eta_secs = None;
                         self.active_password = None;
                         self.pending_selected_paths = None;
-                        self.status_text = format!("Ошибка: {err}");
                         finished = true;
+                        if let Some(batch) = self.active_batch.as_mut() {
+                            let name = batch
+                                .items
+                                .get(batch.current_idx)
+                                .map(BatchArchiveItem::display_name)
+                                .unwrap_or_else(|| "archive".to_string());
+                            batch.failed.push((name, err));
+                            batch.current_idx += 1;
+                            batch_advance = true;
+                        } else {
+                            self.is_busy = false;
+                            self.is_error = true;
+                            self.last_task_succeeded = false;
+                            self.progress = None;
+                            self.eta_secs = None;
+                            self.status_text = format!("Ошибка: {err}");
+                        }
                     }
                 }
             }
@@ -1290,6 +1715,11 @@ impl ArchiverApp {
         if finished {
             self.rx = None;
             self.cancel_flag = None;
+        }
+        if batch_cancel {
+            self.finish_batch(ctx, true);
+        } else if batch_advance {
+            self.start_next_batch_item(ctx);
         }
         if recalc_size {
             self.trigger_size_recalc(ctx);
@@ -1670,6 +2100,52 @@ impl ArchiverApp {
                     }
                 }
 
+                let mut toggle_assoc_rar = self.assoc_rar_enabled;
+                if ui
+                    .checkbox(&mut toggle_assoc_rar, "Также открывать двойным кликом .rar")
+                    .changed()
+                {
+                    match win_shell::set_assoc_rar(toggle_assoc_rar) {
+                        Ok(()) => {
+                            self.assoc_rar_enabled = toggle_assoc_rar;
+                            self.assoc_needs_update = win_shell::assoc_needs_update();
+                            let msg = if toggle_assoc_rar {
+                                "Файлы .rar теперь открываются через RustArch."
+                            } else {
+                                "Ассоциация .rar снята."
+                            };
+                            self.shell_notice = Some((msg.to_string(), false));
+                        }
+                        Err(err) => {
+                            self.shell_notice =
+                                Some((format!("Не удалось обновить ассоциацию .rar: {err}"), true));
+                        }
+                    }
+                }
+
+                let mut toggle_assoc_tar = self.assoc_tar_enabled;
+                if ui
+                    .checkbox(&mut toggle_assoc_tar, "Также открывать двойным кликом .tar")
+                    .changed()
+                {
+                    match win_shell::set_assoc_tar(toggle_assoc_tar) {
+                        Ok(()) => {
+                            self.assoc_tar_enabled = toggle_assoc_tar;
+                            self.assoc_needs_update = win_shell::assoc_needs_update();
+                            let msg = if toggle_assoc_tar {
+                                "Файлы .tar теперь открываются через RustArch."
+                            } else {
+                                "Ассоциация .tar снята."
+                            };
+                            self.shell_notice = Some((msg.to_string(), false));
+                        }
+                        Err(err) => {
+                            self.shell_notice =
+                                Some((format!("Не удалось обновить ассоциацию .tar: {err}"), true));
+                        }
+                    }
+                }
+
                 if self.context_menu_needs_update || self.assoc_needs_update {
                     ui.horizontal(|ui| {
                         ui.label(
@@ -1879,11 +2355,27 @@ impl ArchiverApp {
                 });
 
                 if let Some((msg, is_err)) = &self.update_notice {
-                    ui.label(
-                        RichText::new(msg)
-                            .size(12.0_f32)
-                            .color(if *is_err { p.error } else { p.success }),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(msg)
+                                .size(12.0_f32)
+                                .color(if *is_err { p.error } else { p.success }),
+                        )
+                        .wrap(),
                     );
+                }
+
+                if let Some(url) = self.update_warning_url.clone() {
+                    if ui
+                        .link(
+                            RichText::new(url.clone())
+                                .size(12.0_f32)
+                                .color(p.accent),
+                        )
+                        .clicked()
+                    {
+                        win_native::open_url(&url);
+                    }
                 }
 
                 if let Some(info) = self
@@ -2024,25 +2516,41 @@ impl ArchiverApp {
                     } else {
                         ""
                     };
-                    let mode_badge = match self.mode {
-                        AppMode::Compress => {
-                            format!("Режим: Упаковка ({}{size_tag})", self.inputs.len())
-                        }
-                        AppMode::Extract if self.inputs.len() > 1 => {
-                            format!(
-                                "Режим: Распаковка (многотомный • частей: {}{size_tag}{lock_tag})",
-                                self.inputs.len()
-                            )
-                        }
-                        AppMode::Extract => format!("Режим: Распаковка (1{size_tag}{lock_tag})"),
-                        AppMode::Verify if self.inputs.len() > 1 => {
-                            format!(
-                                "Режим: Проверка целостности (многотомный • частей: {}{size_tag}{lock_tag})",
-                                self.inputs.len()
-                            )
-                        }
-                        AppMode::Verify => {
-                            format!("Режим: Проверка целостности (1{size_tag}{lock_tag})")
+                    let mode_badge = if self.batch_candidates.len() >= 2
+                        && self.mode == AppMode::Extract
+                    {
+                        format!(
+                            "Режим: Пакетная распаковка (архивов: {}{size_tag}{lock_tag})",
+                            self.batch_candidates.len()
+                        )
+                    } else if self.batch_candidates.len() >= 2 && self.mode == AppMode::Verify {
+                        format!(
+                            "Режим: Пакетная проверка (архивов: {}{size_tag}{lock_tag})",
+                            self.batch_candidates.len()
+                        )
+                    } else {
+                        match self.mode {
+                            AppMode::Compress => {
+                                format!("Режим: Упаковка ({}{size_tag})", self.inputs.len())
+                            }
+                            AppMode::Extract if self.inputs.len() > 1 => {
+                                format!(
+                                    "Режим: Распаковка (многотомный • частей: {}{size_tag}{lock_tag})",
+                                    self.inputs.len()
+                                )
+                            }
+                            AppMode::Extract => {
+                                format!("Режим: Распаковка (1{size_tag}{lock_tag})")
+                            }
+                            AppMode::Verify if self.inputs.len() > 1 => {
+                                format!(
+                                    "Режим: Проверка целостности (многотомный • частей: {}{size_tag}{lock_tag})",
+                                    self.inputs.len()
+                                )
+                            }
+                            AppMode::Verify => {
+                                format!("Режим: Проверка целостности (1{size_tag}{lock_tag})")
+                            }
                         }
                     };
                     ui.label(RichText::new(mode_badge).strong().color(p.accent));
@@ -2053,6 +2561,8 @@ impl ArchiverApp {
                             .clicked()
                         {
                             self.inputs.clear();
+                            self.batch_candidates.clear();
+                            self.active_batch = None;
                             self.output_name.clear();
                             self.mode = AppMode::Compress;
                             self.compress_with_password = false;
@@ -2110,6 +2620,7 @@ impl ArchiverApp {
                 if let Some(idx) = remove_idx {
                     self.inputs.remove(idx);
                     self.pending_selected_paths = None;
+                    self.refresh_batch_candidates();
                     if self.inputs.is_empty() {
                         self.output_name.clear();
                         self.mode = AppMode::Compress;
@@ -2131,20 +2642,33 @@ impl ArchiverApp {
         card_frame(p).show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            let is_extractable_selection = !self.inputs.is_empty()
+            let is_single_archive_selection = !self.inputs.is_empty()
                 && ((self.inputs.len() == 1
                     && (ArchiveFormat::from_path(&self.inputs[0]).is_some()
                         || parse_volume_path(&self.inputs[0]).is_some()))
                     || all_belong_to_same_split_archive(&self.inputs));
+            let is_batch_archive_selection = self.batch_candidates.len() >= 2;
+            let is_extractable_selection =
+                is_single_archive_selection || is_batch_archive_selection;
 
             if is_extractable_selection {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Действие:").strong());
                     let old_mode = self.mode;
                     ui.add_enabled_ui(!self.is_busy, |ui| {
-                        ui.selectable_value(&mut self.mode, AppMode::Extract, "Распаковать");
+                        let extract_lbl = if is_batch_archive_selection {
+                            "Распаковать все"
+                        } else {
+                            "Распаковать"
+                        };
+                        let verify_lbl = if is_batch_archive_selection {
+                            "Проверить все"
+                        } else {
+                            "Проверить"
+                        };
+                        ui.selectable_value(&mut self.mode, AppMode::Extract, extract_lbl);
                         if self.config.verify_integrity_enabled {
-                            ui.selectable_value(&mut self.mode, AppMode::Verify, "Проверить");
+                            ui.selectable_value(&mut self.mode, AppMode::Verify, verify_lbl);
                         }
                         ui.selectable_value(&mut self.mode, AppMode::Compress, "Переупаковать");
                     });
@@ -2160,7 +2684,7 @@ impl ArchiverApp {
                         self.suggest_output_name();
                     }
 
-                    if self.config.archive_preview_enabled {
+                    if is_single_archive_selection && self.config.archive_preview_enabled {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add_enabled(
@@ -2302,7 +2826,45 @@ impl ArchiverApp {
                 if self.current_archive_encrypted {
                     ui.label(
                         RichText::new(
-                            "Архив защищён паролем — при запуске появится окно ввода пароля.",
+                            "Есть архивы под паролем — при запуске появится окно ввода пароля.",
+                        )
+                        .size(11.5_f32)
+                        .color(p.accent),
+                    );
+                }
+            } else if self.mode == AppMode::Extract && is_batch_archive_selection {
+                let batch_dir_preview = match self.resolve_output_dir(None) {
+                    Some(dir) => format!(
+                        "Каждый архив ({}) распакуется в отдельную папку внутри: {}",
+                        self.batch_candidates.len(),
+                        dir.display()
+                    ),
+                    None => format!(
+                        "Каждый архив ({}) распакуется в отдельную папку рядом с исходным файлом.",
+                        self.batch_candidates.len()
+                    ),
+                };
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(batch_dir_preview)
+                            .size(12.5_f32)
+                            .color(p.text_muted),
+                    )
+                    .wrap(),
+                );
+                if self.current_archive_encrypted {
+                    ui.label(
+                        RichText::new(
+                            "В очереди есть архивы под паролем — при необходимости можно ввести пароль или пропустить архив.",
+                        )
+                        .size(11.5_f32)
+                        .color(p.accent),
+                    );
+                }
+                if self.config.delete_source_after_extract {
+                    ui.label(
+                        RichText::new(
+                            "Внимание: успешно распакованные исходные архивы будут удалены (включено в Настройках).",
                         )
                         .size(11.5_f32)
                         .color(p.accent),
@@ -2416,8 +2978,10 @@ impl ArchiverApp {
                 || self.split_preset != SplitPreset::Custom
                 || self.split_limit_bytes().is_some();
 
-            let name_ok =
-                self.mode == AppMode::Verify || !sanitize_name(&self.output_name).is_empty();
+            let is_batch_mode = self.batch_candidates.len() >= 2 && self.mode != AppMode::Compress;
+            let name_ok = self.mode == AppMode::Verify
+                || is_batch_mode
+                || !sanitize_name(&self.output_name).is_empty();
 
             let can_run = !self.is_busy && !self.inputs.is_empty() && name_ok && split_ok;
 
@@ -2440,9 +3004,15 @@ impl ArchiverApp {
                 }
             } else {
                 let action_text = match self.mode {
-                    AppMode::Compress => "Сжать сейчас",
-                    AppMode::Extract => "Распаковать сейчас",
-                    AppMode::Verify => "Проверить целостность",
+                    AppMode::Compress => "Сжать сейчас".to_string(),
+                    AppMode::Extract if is_batch_mode => {
+                        format!("Распаковать все ({})", self.batch_candidates.len())
+                    }
+                    AppMode::Extract => "Распаковать сейчас".to_string(),
+                    AppMode::Verify if is_batch_mode => {
+                        format!("Проверить все ({})", self.batch_candidates.len())
+                    }
+                    AppMode::Verify => "Проверить целостность".to_string(),
                 };
 
                 let main_btn = egui::Button::new(
@@ -2520,10 +3090,13 @@ impl ArchiverApp {
             } else {
                 p.text_muted
             };
-            ui.label(
-                RichText::new(&self.status_text)
-                    .size(13.0_f32)
-                    .color(status_color),
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&self.status_text)
+                        .size(13.0_f32)
+                        .color(status_color),
+                )
+                .wrap(),
             );
         }
     }
@@ -2704,6 +3277,238 @@ impl ArchiverApp {
         }
     }
 
+    fn render_batch_confirm_modal(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some(items) = self.pending_batch_archives.clone() else {
+            return;
+        };
+
+        let show_verify = self.config.verify_integrity_enabled;
+        let desired_w = if show_verify { 540.0_f32 } else { 460.0_f32 };
+        let win_w = modal_fixed_width(ctx, desired_w);
+        let count = items.len();
+        let encrypted_count = items.iter().filter(|i| i.encrypted).count();
+        let dest_preview = self
+            .resolve_output_dir(items[0].volumes.first().map(|v| v.as_path()))
+            .map(|d| d.display().to_string())
+            .unwrap_or_else(|| "рядом с исходными файлами".to_string());
+        let mut action: Option<u8> = None;
+
+        egui::Window::new(format!("Обнаружено архивов: {count}"))
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .min_width(win_w)
+            .max_width(win_w)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(win_w - 16.0_f32);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0_f32, 9.0_f32);
+                ui.label(
+                    RichText::new("Выбрано несколько архивов — что с ними сделать?")
+                        .color(p.text_muted),
+                );
+
+                Frame::default()
+                    .fill(p.drop_bg)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .rounding(Rounding::same(6.0_f32))
+                    .inner_margin(Margin::symmetric(8.0_f32, 6.0_f32))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .max_height(110.0_f32)
+                            .show(ui, |ui| {
+                                for item in &items {
+                                    let parts_tag = if item.volumes.len() > 1 {
+                                        format!(" • частей: {}", item.volumes.len())
+                                    } else {
+                                        String::new()
+                                    };
+                                    let lock_tag = if item.encrypted {
+                                        " • под паролем"
+                                    } else {
+                                        ""
+                                    };
+                                    let line = format!(
+                                        "{} ({}{parts_tag}{lock_tag})",
+                                        item.display_name(),
+                                        item.format.short_label()
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(line)
+                                                .size(12.5_f32)
+                                                .color(p.text_primary),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
+                            });
+                    });
+
+                if encrypted_count > 0 {
+                    ui.label(
+                        RichText::new(format!(
+                            "Защищено паролем: {encrypted_count} — при распаковке можно ввести пароль или пропустить архив."
+                        ))
+                        .size(12.0_f32)
+                        .color(p.accent),
+                    );
+                }
+
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!(
+                            "Каждый архив распакуется в отдельную папку внутри: {dest_preview}"
+                        ))
+                        .size(12.0_f32)
+                        .color(p.text_muted),
+                    )
+                    .wrap(),
+                );
+
+                ui.add_space(6.0_f32);
+                ui.horizontal(|ui| {
+                    let extract_btn = egui::Button::new(
+                        RichText::new("Распаковать все")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .min_size(Vec2::new(132.0_f32, 34.0_f32))
+                    .rounding(Rounding::same(6.0_f32));
+                    if ui.add(extract_btn).clicked() {
+                        action = Some(1);
+                    }
+
+                    if show_verify
+                        && ui
+                            .add(
+                                egui::Button::new("Проверить все")
+                                    .min_size(Vec2::new(112.0_f32, 34.0_f32))
+                                    .rounding(Rounding::same(6.0_f32)),
+                            )
+                            .clicked()
+                    {
+                        action = Some(4);
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new("К упаковке")
+                                .min_size(Vec2::new(96.0_f32, 34.0_f32))
+                                .rounding(Rounding::same(6.0_f32)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(2);
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new("Отмена")
+                                .min_size(Vec2::new(72.0_f32, 34.0_f32))
+                                .rounding(Rounding::same(6.0_f32)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(3);
+                    }
+                });
+            });
+
+        match action {
+            Some(1) => {
+                self.pending_batch_archives = None;
+                self.setup_batch_and_start(items, AppMode::Extract, ctx);
+            }
+            Some(2) => {
+                self.pending_batch_archives = None;
+                let mut flat = Vec::new();
+                for item in &items {
+                    flat.extend(item.volumes.iter().cloned());
+                }
+                self.append_for_compress(flat, ctx);
+            }
+            Some(3) => {
+                self.pending_batch_archives = None;
+            }
+            Some(4) => {
+                self.pending_batch_archives = None;
+                self.setup_batch_and_start(items, AppMode::Verify, ctx);
+            }
+            _ => {}
+        }
+    }
+
+    fn render_update_warning_modal(&mut self, ctx: &egui::Context, p: Palette) {
+        let Some(warn) = self.update_warning_modal.clone() else {
+            return;
+        };
+
+        let win_w = modal_fixed_width(ctx, 500.0_f32);
+        let mut close = false;
+
+        egui::Window::new("Предупреждение безопасности (SHA-256)")
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .min_width(win_w)
+            .max_width(win_w)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.set_width(win_w - 16.0_f32);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0_f32, 9.0_f32);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&warn.message)
+                            .size(13.0_f32)
+                            .strong()
+                            .color(p.error),
+                    )
+                    .wrap(),
+                );
+                if ui
+                    .link(
+                        RichText::new(&warn.release_url)
+                            .size(12.5_f32)
+                            .color(p.accent),
+                    )
+                    .clicked()
+                {
+                    win_native::open_url(&warn.release_url);
+                }
+
+                ui.add_space(6.0_f32);
+                ui.horizontal(|ui| {
+                    let open_btn = egui::Button::new(
+                        RichText::new("Открыть GitHub")
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .fill(p.accent)
+                    .min_size(Vec2::new(140.0_f32, 34.0_f32))
+                    .rounding(Rounding::same(6.0_f32));
+                    if ui.add(open_btn).clicked() {
+                        win_native::open_url(&warn.release_url);
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new("Закрыть")
+                                .min_size(Vec2::new(96.0_f32, 34.0_f32))
+                                .rounding(Rounding::same(6.0_f32)),
+                        )
+                        .clicked()
+                    {
+                        close = true;
+                    }
+                });
+            });
+
+        if close {
+            self.update_warning_modal = None;
+        }
+    }
+
     fn render_password_modal(&mut self, ctx: &egui::Context, p: Palette) {
         if self.password_prompt.is_none() {
             return;
@@ -2711,6 +3516,7 @@ impl ArchiverApp {
 
         let win_w = modal_fixed_width(ctx, 460.0_f32);
         let mut submitted: Option<(String, PasswordTarget, Option<PreviewTarget>)> = None;
+        let mut skipped = false;
         let mut cancelled = false;
 
         if let Some(prompt) = self.password_prompt.as_mut() {
@@ -2805,6 +3611,18 @@ impl ArchiverApp {
                             ));
                         }
 
+                        if prompt.can_skip
+                            && ui
+                                .add(
+                                    egui::Button::new("Пропустить")
+                                        .min_size(Vec2::new(104.0_f32, 34.0_f32))
+                                        .rounding(Rounding::same(6.0_f32)),
+                                )
+                                .clicked()
+                        {
+                            skipped = true;
+                        }
+
                         if ui
                             .add(
                                 egui::Button::new("Отмена")
@@ -2835,15 +3653,33 @@ impl ArchiverApp {
                     }
                 }
                 PasswordTarget::Extract | PasswordTarget::Verify => {
-                    self.start_task(ctx);
+                    if self.active_batch.is_some() {
+                        self.start_next_batch_item(ctx);
+                    } else {
+                        self.start_task(ctx);
+                    }
                 }
             }
+        } else if skipped {
+            self.password_prompt = None;
+            self.active_password = None;
+            if let Some(batch) = self.active_batch.as_mut() {
+                if let Some(item) = batch.items.get(batch.current_idx) {
+                    batch.skipped.push(item.display_name());
+                }
+                batch.current_idx += 1;
+            }
+            self.start_next_batch_item(ctx);
         } else if cancelled {
             self.password_prompt = None;
             self.active_password = None;
             self.pending_selected_paths = None;
-            self.is_error = false;
-            self.status_text = "Ввод пароля отменён.".to_string();
+            if self.active_batch.is_some() {
+                self.finish_batch(ctx, true);
+            } else {
+                self.is_error = false;
+                self.status_text = "Ввод пароля отменён.".to_string();
+            }
         }
     }
 
@@ -3806,11 +4642,13 @@ impl eframe::App for ArchiverApp {
 
         let p = Palette::for_theme(self.config.theme);
         let modal_open = self.pending_archive.is_some()
+            || self.pending_batch_archives.is_some()
             || self.password_prompt.is_some()
             || self.compress_password_prompt.is_some()
             || self.preview_modal.is_some()
             || self.confirm_delete_source_modal
-            || self.verify_result_modal.is_some();
+            || self.verify_result_modal.is_some()
+            || self.update_warning_modal.is_some();
 
         let dropped_paths: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -3859,11 +4697,13 @@ impl eframe::App for ArchiverApp {
             });
 
         self.render_archive_confirm_modal(ctx, p);
+        self.render_batch_confirm_modal(ctx, p);
         self.render_password_modal(ctx, p);
         self.render_compress_password_modal(ctx, p);
         self.render_archive_preview_modal(ctx, p);
         self.render_delete_confirm_modal(ctx, p);
         self.render_verify_result_modal(ctx, p);
+        self.render_update_warning_modal(ctx, p);
         self.render_first_run_anim(ctx, p);
     }
 }

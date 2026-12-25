@@ -2996,7 +2996,7 @@ dependencies = [
 
 [[package]]
 name = "rust_archiver"
-version = "1.0.1"
+version = "1.1.0"
 dependencies = [
  "brotli",
  "bzip2",
@@ -3012,6 +3012,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sevenz-rust2",
+ "sha2",
  "tar",
  "unrar",
  "walkdir",

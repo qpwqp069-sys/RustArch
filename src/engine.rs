@@ -417,6 +417,43 @@ pub(crate) fn inspect_archive_candidate(path: &Path) -> Result<Option<InspectedA
     Ok(None)
 }
 
+pub(crate) fn detect_batch_archives(paths: &[PathBuf]) -> Result<Option<Vec<InspectedArchive>>, String> {
+    if paths.len() < 2 {
+        return Ok(None);
+    }
+
+    for path in paths {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        if ArchiveFormat::from_path(path).is_none() && parse_volume_path(path).is_none() {
+            return Ok(None);
+        }
+    }
+
+    let mut seen_bases: HashSet<PathBuf> = HashSet::new();
+    let mut archives: Vec<InspectedArchive> = Vec::new();
+    for path in paths {
+        let key = parse_volume_path(path)
+            .map(|v| v.base_path)
+            .unwrap_or_else(|| path.clone());
+        if !seen_bases.insert(key) {
+            continue;
+        }
+        if let Some(inspected) = inspect_archive_candidate(path)? {
+            archives.push(inspected);
+        } else {
+            return Ok(None);
+        }
+    }
+
+    if archives.len() >= 2 {
+        Ok(Some(archives))
+    } else {
+        Ok(None)
+    }
+}
+
 struct VolumePart {
     path: PathBuf,
     start: u64,
@@ -3960,5 +3997,36 @@ mod tests {
                 b"FAKE_EXE_BYTES"
             );
         }
+    }
+
+    #[test]
+    fn detect_batch_archives_groups_splits_and_rejects_mixed_files() {
+        let tmp = TempTestDir::new("batch_detect");
+        let zip_a = tmp.path.join("a.zip");
+        let split_1 = tmp.path.join("b.tar.zst.001");
+        let split_2 = tmp.path.join("b.tar.zst.002");
+        let plain_txt = tmp.path.join("notes.txt");
+        fs::write(&zip_a, b"PK\x05\x06").expect("write zip");
+        fs::write(&split_1, b"PART1").expect("write split1");
+        fs::write(&split_2, b"PART2").expect("write split2");
+        fs::write(&plain_txt, b"hello").expect("write txt");
+
+        // Mixed archive + plain file -> None (falls back to compress)
+        assert!(detect_batch_archives(&[zip_a.clone(), plain_txt])
+            .expect("mixed should not error")
+            .is_none());
+
+        // Only 2 parts of the same split archive -> None (handled by single split flow)
+        assert!(detect_batch_archives(&[split_1.clone(), split_2.clone()])
+            .expect("single split should not error")
+            .is_none());
+
+        // Distinct archive + multipart archive -> 2 grouped archives
+        let batch = detect_batch_archives(&[zip_a.clone(), split_1.clone(), split_2.clone()])
+            .expect("batch detect ok")
+            .expect("should detect 2 archives");
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].base_path, zip_a);
+        assert_eq!(batch[1].volumes, vec![split_1, split_2]);
     }
 }

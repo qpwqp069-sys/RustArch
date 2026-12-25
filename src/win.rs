@@ -6,10 +6,6 @@ use std::process::Command;
 #[cfg(windows)]
 pub(crate) mod win_native {
     use std::ffi::c_void;
-    use std::os::windows::process::CommandExt;
-    use std::process::Command;
-
-    pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     #[link(name = "user32")]
     extern "system" {
@@ -24,6 +20,14 @@ pub(crate) mod win_native {
             dw_item1: *const c_void,
             dw_item2: *const c_void,
         );
+        fn ShellExecuteW(
+            hwnd: *mut c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
     }
 
     pub fn play_done_sound() {
@@ -46,10 +50,25 @@ pub(crate) mod win_native {
     }
 
     pub fn open_url(url: &str) {
-        let _ = Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        let lower = url.to_ascii_lowercase();
+        if (!lower.starts_with("https://") && !lower.starts_with("http://"))
+            || url.as_bytes().contains(&0)
+        {
+            return;
+        }
+        const SW_SHOWNORMAL: i32 = 1;
+        let op: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let target: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
 }
 
@@ -147,8 +166,23 @@ pub(crate) mod win_shell {
         is_ext_associated(".7z")
     }
 
+    pub fn is_assoc_rar_enabled() -> bool {
+        is_ext_associated(".rar")
+    }
+
+    pub fn is_assoc_tar_enabled() -> bool {
+        is_ext_associated(".tar")
+    }
+
+    fn any_assoc_enabled() -> bool {
+        is_assoc_main_enabled()
+            || is_assoc_7z_enabled()
+            || is_assoc_rar_enabled()
+            || is_assoc_tar_enabled()
+    }
+
     pub fn assoc_needs_update() -> bool {
-        if !is_assoc_main_enabled() && !is_assoc_7z_enabled() {
+        if !any_assoc_enabled() {
             return false;
         }
         let Ok(exe) = std::env::current_exe() else {
@@ -208,7 +242,7 @@ pub(crate) mod win_shell {
                     let _ = hkcu.delete_subkey_all(path);
                 }
             }
-            if !is_assoc_main_enabled() && !is_assoc_7z_enabled() {
+            if !any_assoc_enabled() {
                 let _ = hkcu.delete_subkey_all(PROGID_KEY);
             }
         }
@@ -222,6 +256,14 @@ pub(crate) mod win_shell {
 
     pub fn set_assoc_7z(enable: bool) -> Result<(), String> {
         set_exts_enabled(&[".7z"], enable)
+    }
+
+    pub fn set_assoc_rar(enable: bool) -> Result<(), String> {
+        set_exts_enabled(&[".rar"], enable)
+    }
+
+    pub fn set_assoc_tar(enable: bool) -> Result<(), String> {
+        set_exts_enabled(&[".tar"], enable)
     }
 
     pub fn refresh_progid_path() -> Result<(), String> {
@@ -251,6 +293,12 @@ pub(crate) mod win_shell {
     pub fn is_assoc_7z_enabled() -> bool {
         false
     }
+    pub fn is_assoc_rar_enabled() -> bool {
+        false
+    }
+    pub fn is_assoc_tar_enabled() -> bool {
+        false
+    }
     pub fn assoc_needs_update() -> bool {
         false
     }
@@ -258,6 +306,12 @@ pub(crate) mod win_shell {
         Err("Доступно только в Windows.".to_string())
     }
     pub fn set_assoc_7z(_enable: bool) -> Result<(), String> {
+        Err("Доступно только в Windows.".to_string())
+    }
+    pub fn set_assoc_rar(_enable: bool) -> Result<(), String> {
+        Err("Доступно только в Windows.".to_string())
+    }
+    pub fn set_assoc_tar(_enable: bool) -> Result<(), String> {
         Err("Доступно только в Windows.".to_string())
     }
     pub fn refresh_progid_path() -> Result<(), String> {

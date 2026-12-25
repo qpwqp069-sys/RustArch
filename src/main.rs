@@ -20,6 +20,8 @@ const APP_ICON_BYTES: &[u8] = include_bytes!("../app_icon.ico");
 pub(crate) const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub(crate) const GITHUB_LATEST_API: &str =
     "https://api.github.com/repos/qpwqp069-sys/RustArch/releases/latest";
+pub(crate) const GITHUB_RELEASES_URL: &str =
+    "https://github.com/qpwqp069-sys/RustArch/releases";
 pub(crate) const CANCELLED_MARKER: &str = "__RUSTARCH_CANCELLED__";
 pub(crate) const PASSWORD_REQUIRED_MARKER: &str = "__RUSTARCH_PASSWORD_REQUIRED__";
 pub(crate) const BAD_PASSWORD_MARKER: &str = "__RUSTARCH_BAD_PASSWORD__";

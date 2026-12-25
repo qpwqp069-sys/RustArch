@@ -7,6 +7,12 @@ fn main() {
         // По желанию можно вшить метаданные, которые видны в свойствах .exe
         res.set_language(0x0019); // Русский язык
         res.set("FileDescription", "RustArch — Быстрый архиватор");
+        res.set("ProductName", "RustArch");
+        res.set("CompanyName", "qpwqp Software");
+        res.set("OriginalFilename", "RustArch.exe");
+        res.set("InternalName", "RustArch");
+        res.set("FileVersion", env!("CARGO_PKG_VERSION"));
+        res.set("ProductVersion", env!("CARGO_PKG_VERSION"));
         res.set("LegalCopyright", "© 2026 RustArch");
         
         if let Err(e) = res.compile() {
